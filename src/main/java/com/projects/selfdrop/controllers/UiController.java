@@ -12,10 +12,13 @@ import com.projects.selfdrop.services.AddressService;
 import com.projects.selfdrop.ui.UiItem;
 import com.projects.selfdrop.utils.IdGenerator;
 import com.projects.selfdrop.utils.LoopbackRequests;
+import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.constraints.NotBlank;
 import org.springframework.stereotype.Controller;
 import org.springframework.ui.Model;
+import org.springframework.web.bind.annotation.CookieValue;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -33,6 +36,10 @@ import java.util.List;
 @Controller
 class UiController {
 
+    /** Remembers the chat the browser had open so "/" reopens it next time. */
+    static final String CHAT_COOKIE = "selfdrop_chat";
+    private static final int CHAT_COOKIE_MAX_AGE_SECONDS = 365 * 24 * 60 * 60;
+
     private final IChatService chatService;
     private final IFileService fileService;
     private final AddressService addressService;
@@ -49,15 +56,22 @@ class UiController {
     @GetMapping("/")
     public String index(
             @RequestParam(required = false) String chat,
+            @CookieValue(name = CHAT_COOKIE, required = false) String rememberedChat,
             Model model,
-            HttpServletRequest request) {
+            HttpServletRequest request,
+            HttpServletResponse response) {
         List<ChatDto> chats = chatService.getAll();
         if (chats.isEmpty()) {
             chatService.ensureDefault();
             chats = chatService.getAll();
         }
 
-        ChatDto selected = selectChat(chats, chat);
+        // An explicit ?chat= wins; otherwise reopen the chat from the last visit.
+        ChatDto selected = selectChat(chats, chat != null ? chat : rememberedChat);
+        if (!selected.id().equals(rememberedChat)) {
+            rememberChat(response, selected.id());
+        }
+
         List<FileDto> files = newestFirst(fileService.getAllByChat(selected.id()));
 
         model.addAttribute("chats", chats);
@@ -115,6 +129,15 @@ class UiController {
     public String deleteChat(@PathVariable String id) {
         chatService.delete(new DeleteChatRequest(id));
         return "redirect:/";
+    }
+
+    private static void rememberChat(HttpServletResponse response, String chatId) {
+        Cookie cookie = new Cookie(CHAT_COOKIE, chatId);
+        cookie.setPath("/");
+        cookie.setMaxAge(CHAT_COOKIE_MAX_AGE_SECONDS);
+        cookie.setHttpOnly(true);
+        cookie.setAttribute("SameSite", "Lax");
+        response.addCookie(cookie);
     }
 
     private static ChatDto selectChat(List<ChatDto> chats, String requestedId) {

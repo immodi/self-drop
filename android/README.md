@@ -64,7 +64,7 @@ Override the image or cache location with `SELFDROP_ANDROID_IMAGE` and
 exists. That file and `android/keystore/` are git-ignored and must never be
 committed.
 
-The v0.2.0 release key was generated once and backed up outside the repository:
+The release key (first used for v0.2.0) was generated once and backed up outside the repository:
 
 ```text
 ~/.config/selfdrop/android-release.jks

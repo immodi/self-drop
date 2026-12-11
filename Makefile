@@ -11,6 +11,14 @@ ANDROID_IMAGE ?= ghcr.io/cirruslabs/android-sdk:35
 ANDROID_DEV ?= android/dev.sh
 ANDROID_RUN = SELFDROP_ANDROID_IMAGE=$(ANDROID_IMAGE) $(ANDROID_DEV)
 
+DESKTOP_DIR ?= $(HOME)/.local/share/applications
+ICON_DIR ?= $(HOME)/.local/share/icons/hicolor/scalable/apps
+DESKTOP_FILE ?= $(DESKTOP_DIR)/io.selfdrop.Selfdrop.desktop
+DESKTOP_ICON ?= $(ICON_DIR)/io.selfdrop.Selfdrop.svg
+JAVA ?= $(shell command -v java)
+SERVICE_DIR ?= $(HOME)/.config/systemd/user
+SERVICE_FILE ?= $(SERVICE_DIR)/selfdrop.service
+
 TAILWIND_VERSION ?= 4.3.3
 TAILWIND_INPUT ?= tailwind/input.css
 TAILWIND_OUTPUT ?= src/main/resources/static/css/style.css
@@ -18,7 +26,8 @@ TAILWIND_CACHE ?= $(HOME)/.cache/selfdrop/tailwind-$(TAILWIND_VERSION)
 
 .DEFAULT_GOAL := help
 
-.PHONY: help tailwind-deps css css-watch build test check run dev image image-full clean clean-data clean-tailwind \
+.PHONY: help tailwind-deps css css-watch build test check run dev jar desktop desktop-install desktop-uninstall \
+	service-install service-uninstall image image-full clean clean-data clean-tailwind \
 	android-image android-build android-release android-test android-lint android-install android-clean android-shell
 
 ## Show the available targets.
@@ -34,6 +43,12 @@ help:
 	@echo "  make check           Alias for test"
 	@echo "  make run             Start the application on http://localhost:8080/"
 	@echo "  make dev             Run css-watch and the application together"
+	@echo "  make jar             Build the runnable jar used by the desktop launcher"
+	@echo "  make desktop         Run Selfdrop in a native window"
+	@echo "  make desktop-install Install the app menu entry and icon"
+	@echo "  make desktop-uninstall Remove the app menu entry and icon"
+	@echo "  make service-install Install a systemd user service for the server"
+	@echo "  make service-uninstall Remove it"
 	@echo "  make image           Build the jar, then the Docker image"
 	@echo "  make image-full      Build the Docker image entirely inside Docker"
 	@echo "  make android-image   Pull the Android SDK build image"
@@ -94,6 +109,61 @@ run:
 ## Run css-watch and the application together.
 dev:
 	$(MAKE) -j2 css-watch run
+
+## Build the runnable jar used by the desktop launcher.
+jar:
+	$(GRADLE) bootJar
+
+## Run Selfdrop in a native WebKitGTK window.
+desktop:
+	./desktop/selfdrop
+
+## Install the desktop entry and icon for the current user.
+desktop-install:
+	mkdir -p "$(DESKTOP_DIR)" "$(ICON_DIR)"
+	sed -e 's|@REPO@|$(CURDIR)|g' \
+		-e 's|@EXEC@|$(CURDIR)/desktop/selfdrop|g' \
+		-e 's|@ICON@|io.selfdrop.Selfdrop|g' \
+		desktop/selfdrop.desktop.in > "$(DESKTOP_FILE)"
+	chmod +x desktop/selfdrop "$(DESKTOP_FILE)"
+	cp src/main/resources/static/favicon.svg "$(DESKTOP_ICON)"
+	@if command -v update-desktop-database >/dev/null 2>&1; then \
+		update-desktop-database "$(DESKTOP_DIR)"; \
+	fi
+	@if [ -f "$(HOME)/.local/share/icons/hicolor/index.theme" ] && \
+		command -v gtk-update-icon-cache >/dev/null 2>&1; then \
+		gtk-update-icon-cache -q "$(HOME)/.local/share/icons/hicolor" || true; \
+	fi
+	@echo "Installed $(DESKTOP_FILE)"
+
+## Remove the desktop entry and icon for the current user.
+desktop-uninstall:
+	rm -f "$(DESKTOP_FILE)" "$(DESKTOP_ICON)"
+	@if command -v update-desktop-database >/dev/null 2>&1; then \
+		update-desktop-database "$(DESKTOP_DIR)"; \
+	fi
+	@echo "Removed the Selfdrop desktop entry."
+
+## Install a systemd user service that keeps the server warm at login.
+service-install:
+	@jar=$$(ls -t "$(CURDIR)"/build/libs/selfdrop-*.jar 2>/dev/null | grep -v -- '-plain' | head -n 1); \
+	if [ -z "$(JAVA)" ]; then echo "java not found in PATH" >&2; exit 1; fi; \
+	if [ -z "$$jar" ]; then echo "Build the jar first: make jar" >&2; exit 1; fi; \
+	mkdir -p "$(SERVICE_DIR)" "$(CURDIR)/data/tmp"; \
+	sed -e 's|@REPO@|$(CURDIR)|g' \
+		-e "s|@JAR@|$$jar|g" \
+		-e 's|@JAVA@|$(JAVA)|g' \
+		desktop/selfdrop.service.in > "$(SERVICE_FILE)"; \
+	systemctl --user daemon-reload; \
+	echo "Installed $(SERVICE_FILE)"; \
+	echo "Enable and start it with: systemctl --user enable --now selfdrop.service"
+
+## Remove the systemd user service.
+service-uninstall:
+	-systemctl --user disable --now selfdrop.service >/dev/null 2>&1
+	rm -f "$(SERVICE_FILE)"
+	-systemctl --user daemon-reload
+	@echo "Removed the Selfdrop user service."
 
 ## Build the jar on the host, then the Docker image that packages it.
 image:

@@ -9,6 +9,7 @@ import com.projects.selfdrop.dtos.responses.FileDto;
 import com.projects.selfdrop.interfaces.IChatService;
 import com.projects.selfdrop.interfaces.IFileService;
 import com.projects.selfdrop.services.AddressService;
+import jakarta.servlet.http.Cookie;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -30,6 +31,7 @@ import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.cookie;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.redirectedUrl;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -98,6 +100,62 @@ public class UiControllerTest {
                 .andExpect(content().string(containsString("hx-get=\"/ui/timeline?chatId=chat-2\"")));
 
         verify(fileService).getAllByChat("chat-2");
+    }
+
+    @Test
+    void indexRemembersTheOpenChatInACookie() throws Exception {
+        when(addressService.isLocalOnly()).thenReturn(true);
+        ChatDto other = new ChatDto(2L, "chat-2", "Work", 901L);
+        when(chatService.getAll()).thenReturn(List.of(CHAT, other));
+        when(fileService.getAllByChat("chat-2")).thenReturn(List.of());
+
+        mockMvc.perform(get("/").param("chat", "chat-2"))
+                .andExpect(status().isOk())
+                .andExpect(cookie().value(UiController.CHAT_COOKIE, "chat-2"))
+                .andExpect(cookie().path(UiController.CHAT_COOKIE, "/"))
+                .andExpect(cookie().httpOnly(UiController.CHAT_COOKIE, true))
+                .andExpect(content().string(containsString("hx-get=\"/ui/timeline?chatId=chat-2\"")));
+    }
+
+    @Test
+    void indexReopensTheRememberedChat() throws Exception {
+        when(addressService.isLocalOnly()).thenReturn(true);
+        ChatDto other = new ChatDto(2L, "chat-2", "Work", 901L);
+        when(chatService.getAll()).thenReturn(List.of(CHAT, other));
+        when(fileService.getAllByChat("chat-2")).thenReturn(List.of());
+
+        mockMvc.perform(get("/").cookie(new Cookie(UiController.CHAT_COOKIE, "chat-2")))
+                .andExpect(status().isOk())
+                .andExpect(content().string(containsString("hx-get=\"/ui/timeline?chatId=chat-2\"")));
+
+        verify(fileService).getAllByChat("chat-2");
+    }
+
+    @Test
+    void explicitChatParameterWinsOverTheRememberedChat() throws Exception {
+        when(addressService.isLocalOnly()).thenReturn(true);
+        ChatDto other = new ChatDto(2L, "chat-2", "Work", 901L);
+        when(chatService.getAll()).thenReturn(List.of(CHAT, other));
+        when(fileService.getAllByChat("chat-2")).thenReturn(List.of());
+
+        mockMvc.perform(get("/")
+                        .param("chat", "chat-2")
+                        .cookie(new Cookie(UiController.CHAT_COOKIE, CHAT_ID)))
+                .andExpect(status().isOk())
+                .andExpect(cookie().value(UiController.CHAT_COOKIE, "chat-2"))
+                .andExpect(content().string(containsString("hx-get=\"/ui/timeline?chatId=chat-2\"")));
+    }
+
+    @Test
+    void staleRememberedChatFallsBackToTheFirstChat() throws Exception {
+        when(addressService.isLocalOnly()).thenReturn(true);
+        when(chatService.getAll()).thenReturn(List.of(CHAT));
+        when(fileService.getAllByChat(CHAT_ID)).thenReturn(List.of());
+
+        mockMvc.perform(get("/").cookie(new Cookie(UiController.CHAT_COOKIE, "deleted-chat")))
+                .andExpect(status().isOk())
+                .andExpect(cookie().value(UiController.CHAT_COOKIE, CHAT_ID))
+                .andExpect(content().string(containsString("hx-get=\"/ui/timeline?chatId=" + CHAT_ID + "\"")));
     }
 
     @Test

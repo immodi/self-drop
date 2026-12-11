@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Selfdrop
+GenericName=Device Inbox
+Comment=Send files and text between your own devices
+Exec=@EXEC@
+TryExec=@EXEC@
+Path=@REPO@
+Icon=@ICON@
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=selfdrop;share;clipboard;files;inbox;
+StartupNotify=true
+StartupWMClass=selfdrop

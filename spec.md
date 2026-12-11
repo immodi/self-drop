@@ -670,6 +670,12 @@ state is remembered in `localStorage`. Each sidebar row selects the chat,
 edits its name inline through `POST /ui/chat/{id}/rename`, or deletes it.
 `POST /ui/chat` is used by the "New chat" button with the name `New chat`.
 
+The last opened chat is remembered in the `selfdrop_chat` cookie (one year,
+`Path=/`, `HttpOnly`, `SameSite=Lax`). `GET /` without `?chat=` reopens that
+chat when it still exists and otherwise falls back to the first chat, so the
+selection survives server restarts and new browser sessions. An explicit
+`?chat=` always wins and refreshes the cookie.
+
 ---
 
 ## 6. Ordering and cursors

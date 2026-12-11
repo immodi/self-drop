@@ -374,13 +374,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val selected = _state.value.selectedChatId
-            if (chats.none { it.id == selected }) {
-                val next = chats.first().id
+            val next = initialChatId(chats, selected)
+            if (next != null && next != selected) {
                 settingsStore.saveSelectedChat(next)
                 settings = settings.copy(selectedChatId = next)
                 _state.update { it.copy(selectedChatId = next, items = emptyList()) }
             }
-            _state.value.selectedChatId?.let { loadItems(session, it) }
+            if (next != null) loadItems(session, next)
         }
     }
 
@@ -426,9 +426,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val chats = loadChats(session)
         _state.update { it.copy(chats = chats) }
 
-        val desired = settings.selectedChatId
-            ?.takeIf { saved -> chats.any { it.id == saved } }
-            ?: chats.firstOrNull()?.id
+        val desired = initialChatId(chats, settings.selectedChatId)
 
         if (desired != null) {
             settingsStore.saveSelectedChat(desired)

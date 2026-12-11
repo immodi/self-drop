@@ -1,0 +1,995 @@
+#!/usr/bin/env python3
+"""Selfdrop desktop shell.
+
+Shows the built-in UI in a native WebKitGTK window and controls the local
+backend from the title bar. The server always runs with this repository as its
+working directory, so it reads and writes ./data like every other run mode.
+
+When the `selfdrop.service` systemd user unit is installed (make
+service-install), the title bar starts and stops that service. Otherwise the
+launcher starts and stops its own JVM. Closing the window stops the backend
+unless "Keep server running after close" is enabled in the menu, so closing the
+app also cuts off other devices.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import html
+import json
+import os
+import pathlib
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+APP_ID = "io.selfdrop.Selfdrop"
+SERVICE_NAME = "selfdrop.service"
+REPO = pathlib.Path(__file__).resolve().parent.parent
+DATA = REPO / "data"
+LOG = DATA / "desktop.log"
+PIDFILE = DATA / "desktop.pid"
+LOCKFILE = DATA / "desktop.lock"
+PREFS = DATA / "desktop-prefs.json"
+
+START_TIMEOUT_SECONDS = 60.0
+STOP_TIMEOUT_SECONDS = 15.0
+DEFAULT_PORT = int(os.environ.get("SELFDROP_PORT", "8080"))
+
+
+class StartError(Exception):
+    """The server could not be started, stopped, or is not the expected one."""
+
+
+# --------------------------------------------------------------------------- #
+# Small helpers
+# --------------------------------------------------------------------------- #
+
+
+def log(message: str) -> None:
+    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}"
+    try:
+        DATA.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except OSError:
+        pass
+    print(line, file=sys.stderr)
+
+
+def notify(message: str) -> None:
+    """Best-effort desktop notification, since a .desktop launch has no stdout."""
+    if not shutil.which("notify-send"):
+        return
+    try:
+        subprocess.run(
+            ["notify-send", "--app-name=Selfdrop", "Selfdrop", message],
+            timeout=5,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def fail(message: str) -> None:
+    log(message)
+    notify(message)
+    raise SystemExit(1)
+
+
+def base_url(port: int) -> str:
+    return f"http://127.0.0.1:{port}"
+
+
+def ping(port: int, timeout: float = 0.5) -> str | None:
+    """Return the server id when Selfdrop answers, otherwise None."""
+    try:
+        with urllib.request.urlopen(f"{base_url(port)}/ping", timeout=timeout) as response:
+            if response.status != 200:
+                return None
+            payload = json.load(response)
+    except Exception:
+        return None
+    return payload.get("id") if isinstance(payload, dict) else None
+
+
+def expected_server_id() -> str | None:
+    try:
+        value = (DATA / "server-id").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return value or None
+
+
+def log_tail(lines: int = 30) -> str:
+    try:
+        raw = LOG.read_bytes()[-8192:]
+    except OSError:
+        return ""
+    return "\n".join(raw.decode("utf-8", "replace").splitlines()[-lines:])
+
+
+def load_prefs() -> dict[str, object]:
+    try:
+        data = json.loads(PREFS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_prefs(prefs: dict[str, object]) -> None:
+    try:
+        DATA.mkdir(parents=True, exist_ok=True)
+        temporary = PREFS.with_suffix(".tmp")
+        temporary.write_text(json.dumps(prefs, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(PREFS)
+    except OSError as exc:
+        log(f"could not save desktop preferences: {exc}")
+
+
+# --------------------------------------------------------------------------- #
+# systemd user service
+# --------------------------------------------------------------------------- #
+
+
+def systemctl(*args: str, timeout: float = 3.0) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            ["systemctl", "--user", *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return subprocess.CompletedProcess(args, 1, "", f"systemctl timed out: {exc}")
+    except OSError as exc:
+        return subprocess.CompletedProcess(args, 1, "", str(exc))
+
+
+def service_available() -> bool:
+    """True when the optional selfdrop.service user unit is installed."""
+    if not shutil.which("systemctl"):
+        return False
+    result = systemctl("show", SERVICE_NAME, "--property=LoadState", "--value", timeout=2)
+    return result.returncode == 0 and result.stdout.strip() == "loaded"
+
+
+def service_state() -> str:
+    result = systemctl("is-active", SERVICE_NAME, timeout=2)
+    return result.stdout.strip() or "unknown"
+
+
+def backend_log_tail(service_mode: bool) -> str:
+    if service_mode:
+        result = systemctl("status", SERVICE_NAME, "--no-pager", "--lines=30", timeout=3)
+        text = (result.stdout + result.stderr).strip()
+        if text:
+            return text
+    return log_tail()
+
+
+# --------------------------------------------------------------------------- #
+# Launcher-managed JVM (used when no systemd unit is installed)
+# --------------------------------------------------------------------------- #
+
+
+def jar_path() -> pathlib.Path | None:
+    candidates = [
+        path
+        for path in (REPO / "build" / "libs").glob("selfdrop-*.jar")
+        if not path.name.endswith("-plain.jar")
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda path: path.stat().st_mtime)
+
+
+def managed_pid() -> int | None:
+    """PID from the pidfile, but only if it still looks like our server."""
+    try:
+        pid = int(PIDFILE.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    try:
+        cmdline = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    return pid if b"selfdrop" in cmdline else None
+
+
+def alive(pid: int) -> bool:
+    """True while the process exists and is not a zombie.
+
+    A launcher-started JVM is our child, so after SIGTERM it can linger as a
+    zombie until reaped; os.kill(pid, 0) still succeeds for that, which would
+    make shutdown look like a 15-second hang.
+    """
+    try:
+        stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    try:
+        state = stat.rsplit(")", 1)[1].split()[0]
+    except IndexError:
+        return True
+    return state not in ("Z", "X", "x")
+
+
+def signal_server(pid: int, sig: int) -> None:
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+
+
+def stop_managed_server() -> bool:
+    """Stop a server started by this launcher. Returns True if one was stopped."""
+    pid = managed_pid()
+    if pid is None:
+        PIDFILE.unlink(missing_ok=True)
+        return False
+
+    log(f"stopping server (pid {pid})")
+    signal_server(pid, signal.SIGTERM)
+    deadline = time.monotonic() + STOP_TIMEOUT_SECONDS
+    while time.monotonic() < deadline and alive(pid):
+        time.sleep(0.1)
+    if alive(pid):
+        log(f"server did not exit in time; killing pid {pid}")
+        signal_server(pid, signal.SIGKILL)
+    PIDFILE.unlink(missing_ok=True)
+    return True
+
+
+def start_managed_server(port: int) -> str:
+    """Start the jar if nothing answers. Returns the attachment mode."""
+    DATA.mkdir(parents=True, exist_ok=True)
+
+    with LOCKFILE.open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            server_id = ping(port)
+            if server_id is not None:
+                expected = expected_server_id()
+                if expected and server_id != expected:
+                    raise StartError(
+                        f"Port {port} is answering, but it is a different Selfdrop "
+                        f"instance (server id {server_id}, expected {expected})."
+                    )
+                return "managed" if managed_pid() is not None else "external"
+
+            jar = jar_path()
+            if jar is None:
+                raise StartError(
+                    "No Selfdrop jar found. Build it first with: ./gradlew bootJar"
+                )
+
+            # Keep multipart scratch files on the same filesystem as data/files
+            # so the app's atomic renames never cross a mount.
+            upload_tmp = DATA / "tmp"
+            upload_tmp.mkdir(parents=True, exist_ok=True)
+
+            log(f"starting {jar.name} on port {port}")
+            output = LOG.open("ab", buffering=0)
+            output.write(
+                f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} "
+                f"launching {jar.name} on port {port} ---\n".encode()
+            )
+            try:
+                proc = subprocess.Popen(
+                    [
+                        "java",
+                        "-jar",
+                        str(jar),
+                        f"--server.port={port}",
+                        f"--spring.servlet.multipart.location={upload_tmp}",
+                    ],
+                    cwd=str(REPO),
+                    stdin=subprocess.DEVNULL,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                output.close()
+                raise StartError(f"Could not start Java: {exc}") from exc
+            output.close()
+            PIDFILE.write_text(f"{proc.pid}\n", encoding="utf-8")
+            return "started"
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+# --------------------------------------------------------------------------- #
+# Backend state and control
+# --------------------------------------------------------------------------- #
+
+ON = "on"
+OFF = "off"
+STARTING = "starting"
+STOPPING = "stopping"
+EXTERNAL = "external"
+CONFLICT = "conflict"
+ERROR = "error"
+UNKNOWN = "unknown"
+
+
+def backend_state(port: int, service_mode: bool) -> str:
+    """Resolve what is serving the port and whether this app controls it."""
+    server_id = ping(port)
+    expected_id = expected_server_id()
+    answers = server_id is not None
+    mismatched = answers and expected_id is not None and server_id != expected_id
+
+    if mismatched:
+        return CONFLICT
+
+    if service_mode:
+        state = service_state()
+        if state in ("active", "reloading"):
+            if answers:
+                return ON
+            return STARTING
+        if state == "activating":
+            return STARTING
+        if state == "deactivating":
+            return STOPPING
+        if state == "failed":
+            return ERROR
+        # The unit is idle. Something else may still hold the port.
+        if answers:
+            return ON if managed_pid() is not None else EXTERNAL
+        return OFF
+
+    if answers:
+        return ON if managed_pid() is not None else EXTERNAL
+    if managed_pid() is not None:
+        return STARTING
+    return OFF
+
+
+def start_backend(port: int, service_mode: bool) -> None:
+    if service_mode:
+        result = systemctl("start", SERVICE_NAME, timeout=START_TIMEOUT_SECONDS)
+        if result.returncode != 0:
+            raise StartError(result.stderr.strip() or "systemctl start failed")
+        return
+    start_managed_server(port)
+
+
+def stop_backend(service_mode: bool) -> bool:
+    if service_mode:
+        result = systemctl("stop", SERVICE_NAME, timeout=STOP_TIMEOUT_SECONDS + 30)
+        if result.returncode != 0:
+            raise StartError(result.stderr.strip() or "systemctl stop failed")
+        return True
+    return stop_managed_server()
+
+
+def backend_is_ours(service_mode: bool) -> bool:
+    if service_mode:
+        return service_state() in {"active", "activating", "reloading", "deactivating"}
+    return managed_pid() is not None
+
+
+# --------------------------------------------------------------------------- #
+# HTML shown while the backend is not serving the app
+# --------------------------------------------------------------------------- #
+
+_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Selfdrop</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  html, body {{ height: 100%; margin: 0; }}
+  body {{
+    display: grid; place-items: center; text-align: center;
+    background: #0b1120; color: #e2e8f0;
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }}
+  main {{ max-width: 36rem; padding: 2rem; }}
+  h1 {{ margin: 0 0 .4rem; font-size: 1.6rem; letter-spacing: -.02em; }}
+  p {{ margin: .35rem 0; color: #94a3b8; }}
+  .spinner {{
+    width: 2rem; height: 2rem; margin: 0 auto 1.2rem;
+    border: 3px solid #1e293b; border-top-color: #34d399; border-radius: 50%;
+    animation: spin .8s linear infinite;
+  }}
+  .hidden {{ display: none; }}
+  @keyframes spin {{ to {{ transform: rotate(360deg); }} }}
+  pre {{
+    margin-top: 1.2rem; padding: 1rem; overflow: auto; max-height: 18rem;
+    text-align: left; font-size: .75rem; color: #cbd5e1;
+    background: #111827; border: 1px solid #1f2937; border-radius: .5rem;
+  }}
+</style>
+</head>
+<body><main>
+  <div class="{spinner}"></div>
+  <h1>Selfdrop</h1>
+  <p>{message}</p>
+  {details}
+</main></body>
+</html>
+"""
+
+
+def page_html(message: str, details: str = "", spinner: bool = False) -> str:
+    return _PAGE.format(
+        spinner="spinner" if spinner else "hidden",
+        message=html.escape(message),
+        details=details,
+    )
+
+
+def starting_page(port: int) -> str:
+    return page_html(f"Starting the local server on port {port}…", spinner=True)
+
+
+def stopping_page() -> str:
+    return page_html("Stopping the local server…", spinner=True)
+
+
+def stopped_page() -> str:
+    return page_html(
+        "The server is off. Other devices cannot reach this machine until it is "
+        "started again. Use “Start server” in the title bar."
+    )
+
+
+def error_page(message: str, details: str = "") -> str:
+    block = f"<pre>{html.escape(details)}</pre>" if details else ""
+    return page_html(message, block)
+
+
+# --------------------------------------------------------------------------- #
+# GTK 4 + WebKit 6 window
+# --------------------------------------------------------------------------- #
+
+
+def run(port: int, keep_running_cli: bool, quit_after: float = 0) -> None:
+    try:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("WebKit", "6.0")
+        from gi.repository import Gio, GLib, Gtk, WebKit
+    except (ImportError, ValueError) as exc:
+        fail(
+            "Selfdrop needs GTK 4 and WebKitGTK 6.0 for Python "
+            f"(python-gobject + webkitgtk-6.0): {exc}"
+        )
+        return
+
+    GLib.set_application_name("Selfdrop")
+    GLib.set_prgname("selfdrop")
+    try:
+        Gtk.Window.set_default_icon_name(APP_ID)
+    except Exception:
+        pass
+
+    class Shell:
+        LABELS = {
+            ON: ("Server on", "#34d399"),
+            OFF: ("Server off", "#64748b"),
+            STARTING: ("Starting server…", "#fbbf24"),
+            STOPPING: ("Stopping server…", "#fbbf24"),
+            EXTERNAL: ("External server", "#60a5fa"),
+            CONFLICT: ("Port in use", "#fb7185"),
+            ERROR: ("Server error", "#fb7185"),
+            UNKNOWN: ("Server status unknown", "#64748b"),
+        }
+
+        def __init__(self, app: Gtk.Application) -> None:
+            self.app = app
+            self.service_mode = service_available()
+            self.state = UNKNOWN
+            self.desired: str | None = None
+            self.page: str | None = None
+            self.busy = False
+            self.transition_since: float | None = None
+            self.gave_up_starting = False
+            self.poll_source: int | None = None
+            self.keep_running = keep_running_cli or bool(
+                load_prefs().get("keep_running", False)
+            )
+
+            self.window = Gtk.ApplicationWindow(application=app)
+            self.window.set_title("Selfdrop")
+            self.window.set_default_size(1120, 780)
+            self.window.set_size_request(440, 320)
+
+            # Keep cookies (including the server's last-chat cookie) between
+            # app launches. WebKitGTK keeps them in memory unless told where to
+            # persist them.
+            try:
+                cookie_manager = WebKit.NetworkSession.get_default().get_cookie_manager()
+                cookie_manager.set_persistent_storage(
+                    str(DATA / "webkit-cookies.sqlite"),
+                    WebKit.CookiePersistentStorage.SQLITE,
+                )
+            except Exception as exc:
+                log(f"could not enable persistent cookies: {exc}")
+
+            self.webview = WebKit.WebView()
+            try:
+                self.webview.set_settings(self.default_settings())
+            except Exception:
+                pass
+            self.webview.connect("notify::title", self.on_title)
+            try:
+                self.webview.connect("download-started", self.on_download)
+                self.webview.connect("decide-policy", self.on_decide_policy)
+            except TypeError:
+                pass
+            try:
+                self.webview.connect(
+                    "enter-fullscreen", lambda *_: self.window.fullscreen()
+                )
+                self.webview.connect(
+                    "leave-fullscreen", lambda *_: self.window.unfullscreen()
+                )
+            except TypeError:
+                pass
+
+            self.build_header()
+            self.window.set_child(self.webview)
+            self.window.connect("close-request", self.on_close)
+            self.window.present()
+
+            state = backend_state(port, self.service_mode)
+            self.apply_state(state)
+            if state == OFF:
+                self.begin_start()
+            self.poll_source = GLib.timeout_add(1000, self.poll)
+            if quit_after > 0:
+                GLib.timeout_add(max(1, int(quit_after * 1000)), self.auto_close)
+
+        def auto_close(self) -> bool:
+            self.window.close()
+            return GLib.SOURCE_REMOVE
+
+        # -- header -------------------------------------------------------- #
+
+        def build_header(self) -> None:
+            header = Gtk.HeaderBar()
+            try:
+                header.set_show_title_buttons(True)
+            except AttributeError:
+                pass
+
+            title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            title_box.append(Gtk.Label(label="Selfdrop"))
+            self.status_dot = Gtk.Label(label="●")
+            self.status_label = Gtk.Label(label="Server status unknown")
+            title_box.append(self.status_dot)
+            title_box.append(self.status_label)
+            header.set_title_widget(title_box)
+
+            self.toggle_button = Gtk.Button(label="Start server")
+            self.toggle_button.connect("clicked", self.on_toggle)
+            self.toggle_button.set_tooltip_text("Start or stop the local backend")
+            header.pack_end(self.toggle_button)
+
+            menu = Gio.Menu()
+            menu.append("Keep server running after close", "win.keep-running")
+            menu.append("Quit", "win.quit")
+            menu_button = Gtk.MenuButton()
+            menu_button.set_icon_name("open-menu-symbolic")
+            menu_button.set_menu_model(menu)
+            menu_button.set_tooltip_text("Server options")
+            header.pack_end(menu_button)
+
+            keep_action = Gio.SimpleAction.new_stateful(
+                "keep-running", None, GLib.Variant.new_boolean(self.keep_running)
+            )
+            keep_action.connect("change-state", self.on_keep_running)
+            self.window.add_action(keep_action)
+
+            quit_action = Gio.SimpleAction.new("quit", None)
+            quit_action.connect("activate", lambda *_: self.window.close())
+            self.window.add_action(quit_action)
+
+            self.window.set_titlebar(header)
+
+        def update_header(self, state: str) -> None:
+            label, color = self.LABELS.get(state, self.LABELS[UNKNOWN])
+            self.status_label.set_text(label)
+            self.status_dot.set_markup(f'<span foreground="{color}">●</span>')
+
+            tip = None
+            if state == ON:
+                self.set_button("Stop server", enabled=not self.busy, destructive=True)
+                tip = f"Backend: {'systemd user service' if self.service_mode else 'launcher JVM'}"
+            elif state in (OFF, ERROR):
+                self.set_button("Start server", enabled=not self.busy, destructive=False)
+            elif state == STARTING:
+                self.set_button("Stop server", enabled=not self.busy, destructive=True)
+                tip = "The server is starting; stop it to cancel."
+            elif state == STOPPING:
+                self.set_button("Stopping…", enabled=False, destructive=False)
+            elif state == EXTERNAL:
+                self.set_button("Start server", enabled=False, destructive=False)
+                tip = (
+                    f"Another process is serving port {port}. "
+                    "Stop it outside Selfdrop Desktop."
+                )
+            elif state == CONFLICT:
+                self.set_button("Start server", enabled=False, destructive=False)
+                tip = "A different Selfdrop instance is using this port."
+            self.toggle_button.set_tooltip_text(tip or "Start or stop the local backend")
+            self.status_label.set_tooltip_text(tip or "")
+
+        def set_button(self, label: str, enabled: bool, destructive: bool) -> None:
+            self.toggle_button.set_label(label)
+            self.toggle_button.set_sensitive(enabled)
+            if destructive:
+                self.toggle_button.add_css_class("destructive-action")
+                self.toggle_button.remove_css_class("suggested-action")
+            elif enabled:
+                self.toggle_button.add_css_class("suggested-action")
+                self.toggle_button.remove_css_class("destructive-action")
+            else:
+                self.toggle_button.remove_css_class("suggested-action")
+                self.toggle_button.remove_css_class("destructive-action")
+
+        def on_keep_running(self, action, value) -> None:
+            self.keep_running = value.get_boolean()
+            action.set_state(value)
+            prefs = load_prefs()
+            prefs["keep_running"] = self.keep_running
+            save_prefs(prefs)
+
+        # -- backend state ------------------------------------------------- #
+
+        def poll(self) -> bool:
+            state = backend_state(port, self.service_mode)
+
+            # While a start/stop command is in flight, keep showing the target
+            # transition instead of flipping back if systemd has not changed
+            # state yet.
+            if self.desired == ON:
+                if state == ON:
+                    self.desired = None
+                elif state in (OFF, STARTING, STOPPING):
+                    state = STARTING
+                else:
+                    self.desired = None
+            elif self.desired == OFF:
+                if state == OFF:
+                    self.desired = None
+                elif state in (ON, STARTING, STOPPING):
+                    state = STOPPING
+                else:
+                    self.desired = None
+
+            if state != STARTING:
+                self.transition_since = None
+                self.gave_up_starting = False
+            elif self.transition_since is None:
+                self.transition_since = time.monotonic()
+
+            if (
+                state == STARTING
+                and self.transition_since is not None
+                and not self.gave_up_starting
+                and time.monotonic() - self.transition_since > START_TIMEOUT_SECONDS
+            ):
+                self.gave_up_starting = True
+                self.page = "timeout"
+                self.webview.load_html(
+                    error_page(
+                        f"The server did not become ready on port {port}.",
+                        backend_log_tail(self.service_mode),
+                    ),
+                    None,
+                )
+
+            self.apply_state(state)
+            return GLib.SOURCE_CONTINUE
+
+        def apply_state(self, state: str) -> None:
+            self.state = state
+            self.update_header(state)
+
+            if state in (ON, EXTERNAL):
+                if self.page != "ui":
+                    log(f"server ready; loading {base_url(port)}/")
+                    self.webview.load_uri(base_url(port) + "/")
+                    self.page = "ui"
+            elif state == OFF:
+                if self.page != "stopped":
+                    self.webview.load_html(stopped_page(), None)
+                    self.page = "stopped"
+            elif state == STARTING:
+                if self.page not in ("starting", "timeout"):
+                    self.webview.load_html(starting_page(port), None)
+                    self.page = "starting"
+            elif state == STOPPING:
+                if self.page != "stopping":
+                    self.webview.load_html(stopping_page(), None)
+                    self.page = "stopping"
+            elif state == CONFLICT:
+                if self.page != "conflict":
+                    self.webview.load_html(
+                        error_page(
+                            f"Port {port} is answering with a different Selfdrop server.",
+                            "Stop that server, then start the backend again.",
+                        ),
+                        None,
+                    )
+                    self.page = "conflict"
+            elif state == ERROR:
+                if self.page != "error":
+                    self.webview.load_html(
+                        error_page(
+                            "The backend service failed to start.",
+                            backend_log_tail(self.service_mode),
+                        ),
+                        None,
+                    )
+                    self.page = "error"
+
+        # -- controls ------------------------------------------------------ #
+
+        def on_toggle(self, _button) -> None:
+            if self.busy:
+                return
+            if self.state in (ON, STARTING):
+                self.begin_stop()
+            elif self.state in (OFF, ERROR):
+                self.begin_start()
+
+        def begin_start(self) -> None:
+            self.busy = True
+            self.desired = ON
+            self.transition_since = time.monotonic()
+            self.gave_up_starting = False
+            self.apply_state(STARTING)
+            self.run_async(
+                lambda: start_backend(port, self.service_mode),
+                lambda ok, value: self.action_done(ok, value, "start"),
+            )
+
+        def begin_stop(self) -> None:
+            self.busy = True
+            self.desired = OFF
+            self.apply_state(STOPPING)
+            self.run_async(
+                lambda: stop_backend(self.service_mode),
+                lambda ok, value: self.action_done(ok, value, "stop"),
+            )
+
+        def run_async(self, work, done) -> None:
+            def target() -> None:
+                try:
+                    result = (True, work())
+                except Exception as exc:
+                    result = (False, exc)
+                GLib.idle_add(done, *result)
+
+            threading.Thread(target=target, daemon=True).start()
+
+        def action_done(self, ok: bool, value, action: str) -> None:
+            self.busy = False
+            if not ok:
+                self.desired = None
+                message = f"Could not {action} the server: {value}"
+                log(message)
+                notify(message)
+                self.page = "error"
+                self.webview.load_html(
+                    error_page(message, backend_log_tail(self.service_mode)), None
+                )
+                self.update_header(ERROR)
+                return
+            self.poll_now()
+
+        def poll_now(self) -> None:
+            self.poll()
+
+        # -- webview ------------------------------------------------------- #
+
+        def default_settings(self) -> WebKit.Settings:
+            settings = WebKit.Settings()
+            settings.set_enable_developer_extras(bool(os.environ.get("SELFDROP_DEV")))
+            try:
+                settings.set_enable_smooth_scrolling(True)
+            except Exception:
+                pass
+            try:
+                settings.set_enable_media_stream(True)
+            except Exception:
+                pass
+            return settings
+
+        def on_title(self, webview: WebKit.WebView, _param) -> None:
+            title = webview.get_title()
+            if title:
+                self.window.set_title(title)
+
+        def on_download(self, _webview, download) -> None:
+            try:
+                folder = GLib.get_user_special_dir(
+                    GLib.UserDirectory.DIRECTORY_DOWNLOAD
+                )
+                folder = pathlib.Path(folder) if folder else pathlib.Path.home() / "Downloads"
+                folder.mkdir(parents=True, exist_ok=True)
+                name = download.get_suggested_filename() or "selfdrop-download"
+                target = _unique_path(folder / name)
+                download.set_destination(target.as_uri())
+                log(f"downloading to {target}")
+            except Exception as exc:
+                log(f"could not set a download destination: {exc}")
+
+        def on_decide_policy(self, webview, decision, decision_type) -> bool:
+            # Open target="_blank" links in the same window instead of silently
+            # dropping them (WebKitGTK has no tab bar to put them in).
+            if decision_type == WebKit.PolicyDecisionType.NEW_WINDOW_ACTION:
+                try:
+                    request = decision.get_navigation_action().get_request()
+                    webview.load_request(request)
+                    decision.ignore()
+                except Exception as exc:
+                    log(f"could not open new-window link: {exc}")
+                return True
+            return False
+
+        # -- closing ------------------------------------------------------- #
+
+        def on_close(self, _window) -> bool:
+            if self.poll_source is not None:
+                GLib.source_remove(self.poll_source)
+                self.poll_source = None
+
+            if self.keep_running:
+                log("closing window; leaving the server running")
+                self.app.quit()
+                return False
+
+            # A launcher-managed start may still be writing its pidfile while
+            # the window is closing; give it a moment so the stop below finds it.
+            if not self.service_mode and self.desired == ON:
+                deadline = time.monotonic() + 3
+                while managed_pid() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+
+            # Stop a backend this window controls. A start/stop may still be in
+            # flight, so check the desired state as well as the live one.
+            if (
+                backend_is_ours(self.service_mode)
+                or self.desired == ON
+                or self.busy
+            ):
+                log("closing window; stopping the server")
+                self.update_header(STOPPING)
+                try:
+                    stop_backend(self.service_mode)
+                except Exception as exc:
+                    log(f"could not stop the server while closing: {exc}")
+                    notify(f"Could not stop the server: {exc}")
+            self.app.quit()
+            return False
+
+    app = Gtk.Application(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+    shells: list[Shell] = []
+
+    def on_activate(application: Gtk.Application) -> None:
+        # A second launch activates this process instead of starting another
+        # server; just raise the window that is already open.
+        if shells and shells[-1].window.get_visible():
+            shells[-1].window.present()
+            return
+        shells.append(Shell(application))
+
+    app.connect("activate", on_activate)
+    app.set_accels_for_action("win.quit", ["<Control>q"])
+    app.run([sys.argv[0]])
+
+
+def _unique_path(path: pathlib.Path) -> pathlib.Path:
+    if not path.exists():
+        return path
+    stem, suffix = path.stem, path.suffix
+    for index in range(2, 10_000):
+        candidate = path.with_name(f"{stem} ({index}){suffix}")
+        if not candidate.exists():
+            return candidate
+    return path
+
+
+# --------------------------------------------------------------------------- #
+# Entry point
+# --------------------------------------------------------------------------- #
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Run Selfdrop in a native window using the local server."
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_PORT,
+        help=f"local port (default: {DEFAULT_PORT}, or $SELFDROP_PORT)",
+    )
+    parser.add_argument(
+        "--keep-running",
+        action="store_true",
+        help="leave the server running after the window closes",
+    )
+    parser.add_argument(
+        "--start",
+        action="store_true",
+        help="start the backend and exit",
+    )
+    parser.add_argument(
+        "--stop",
+        action="store_true",
+        help="stop the backend and exit",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="print the backend state and exit",
+    )
+    parser.add_argument(
+        "--quit-after",
+        type=float,
+        default=0,
+        help=argparse.SUPPRESS,
+    )
+    args = parser.parse_args()
+
+    service_mode = service_available()
+
+    if args.status:
+        print(backend_state(args.port, service_mode))
+        return
+
+    if args.start:
+        try:
+            start_backend(args.port, service_mode)
+            print("Start requested.")
+        except StartError as exc:
+            fail(str(exc))
+        return
+
+    if args.stop:
+        stopped = False
+        try:
+            if service_mode and service_state() in {
+                "active",
+                "activating",
+                "reloading",
+                "deactivating",
+            }:
+                stopped = stop_backend(True)
+            if managed_pid() is not None:
+                stopped = stop_managed_server() or stopped
+        except StartError as exc:
+            fail(str(exc))
+        print("Selfdrop server stopped." if stopped else "Selfdrop server is not running.")
+        return
+
+    run(args.port, args.keep_running, args.quit_after)
+
+
+if __name__ == "__main__":
+    main()

@@ -19,6 +19,7 @@ Selfdrop is a small, self-hosted inbox for your own devices. Drop text, links, i
 Open the application in a browser and use the built-in chat UI:
 
 - Create as many chat rooms as you need and switch between them from a collapsible sidebar, like a chat app
+- The chat you had open is reopened on your next visit
 - Rename a chat inline from its sidebar row; deleting a chat removes its items and files
 - Every item belongs to exactly one chat
 - Text and links render inline; links are clickable
@@ -319,6 +320,12 @@ A `Makefile` wraps the day-to-day workflows:
 | --- | --- |
 | `make run` | Start the app on `http://localhost:8080/` |
 | `make dev` | Run the app and Tailwind watch mode together |
+| `make jar` | Build the runnable jar used by the desktop launcher |
+| `make desktop` | Run Selfdrop in a native window |
+| `make desktop-install` | Install the app-menu entry and icon |
+| `make desktop-uninstall` | Remove the app-menu entry and icon |
+| `make service-install` | Install a systemd user service for the server |
+| `make service-uninstall` | Remove the systemd user service |
 | `make test` | Run the test suite (`make check` is an alias) |
 | `make build` | Compile, test, and assemble the application |
 | `make css` | Regenerate `src/main/resources/static/css/style.css` |
@@ -367,6 +374,50 @@ The first start creates the storage directory and the persistent server id. If a
 The multipart temp directory (`/var/tmp/selfdrop-uploads` by default) must exist and be writable. The Docker image creates it; for a local run, create it or override `spring.servlet.multipart.location`.
 
 The app listens on every interface, and the footer shows the detected LAN URL (for example `http://192.168.1.104:8080/`) so you can open it from other devices on the same network. When running in Docker, use host networking (`--network host`) so the resolver can see the host's interfaces.
+
+## Desktop app (Linux)
+
+Selfdrop can run as an ordinary desktop application: a native window around the same local server, using the same `./data` directory (`app.db`, `files/`, `server-id`, worker state, and `.env`).
+
+It needs GTK 4, WebKitGTK 6.0, and PyGObject (`webkitgtk-6.0` and `python-gobject` on Arch-based systems; a GNOME desktop usually already has them).
+
+```bash
+make jar               # build build/libs/selfdrop-<version>.jar
+make desktop-install   # app-menu entry and icon for the current user
+```
+
+Launch **Selfdrop** from the app grid, or run `make desktop` from a terminal. The title bar shows whether the backend is on and has a **Start/Stop** button:
+
+- when `selfdrop.service` is installed, the button starts and stops that systemd user service; otherwise the launcher starts and stops its own JVM;
+- an already-running server on port 8080 (for example the Docker container) is labelled **External server**; the app attaches to it but leaves its lifecycle alone;
+- closing the window stops the backend this app controls, so other devices cannot keep syncing after the app is closed;
+- **Keep server running after close** in the menu (`--keep-running` for one session) leaves it on when the window closes.
+
+The same controls are available from a shell:
+
+```bash
+./desktop/selfdrop --status   # on, off, starting, external, ...
+./desktop/selfdrop --start
+./desktop/selfdrop --stop
+```
+
+The launcher also:
+
+- shows a starting page until `/ping` responds, then loads the normal UI;
+- writes server output to `data/desktop.log`;
+- runs from the repository root, so it keeps using the existing database and stored files;
+- keeps multipart upload scratch files in `data/tmp`, on the same filesystem as `data/files`.
+
+The window opens right away, but a cold server start still takes a few seconds (Spring context startup) on a busy machine. To make launches instant, install the service and keep it warm:
+
+```bash
+make service-install
+systemctl --user enable --now selfdrop.service
+```
+
+The service reads `.env` from the repository just like the other run modes. With the service enabled, it starts at login; closing the window still stops it unless you enable **Keep server running after close**. Remove it with `make service-uninstall`.
+
+Only one process can own port 8080. Stop `docker compose` first if you want the native server rather than the launcher attaching to the container.
 
 ## Docker
 
