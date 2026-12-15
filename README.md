@@ -316,7 +316,7 @@ selfdrop download <file-id> --resume
 selfdrop delete <item-id>
 ```
 
-The server URL comes from `--url`, `SELFDROP_URL`, the config saved by `selfdrop config set-url`, or defaults to `http://localhost:8080`. `--chat` accepts a chat id, a unique id prefix, or a chat name. Use `--json` on any command for raw JSON output, and `selfdrop --help` or `selfdrop <command> --help` for all options.
+The server URL comes from `--url`, `SELFDROP_URL`, the config saved by `selfdrop config set-url`, or defaults to `http://localhost:8080`. `--chat` accepts a chat id, a unique id prefix, or a chat name. Use `--json` on any command for raw JSON output, and `selfdrop help`, `selfdrop help <command>`, or `selfdrop <command> --help` for all options.
 
 ## Storage and persistence
 

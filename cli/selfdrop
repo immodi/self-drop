@@ -790,6 +790,27 @@ def cmd_config_clear_url(args: argparse.Namespace) -> Any:
 # ----------------------------------------------------------------------------- cli
 
 
+def find_subcommand(parser: argparse.ArgumentParser, name: str) -> argparse.ArgumentParser | None:
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            found = action.choices.get(name)
+            if found is not None:
+                return found
+    return None
+
+
+def show_help(parser: argparse.ArgumentParser, topic: list[str]) -> int:
+    target = parser
+    for part in topic:
+        found = find_subcommand(target, part)
+        if found is None:
+            print(f"selfdrop: unknown help topic {part!r}", file=sys.stderr)
+            return 1
+        target = found
+    target.print_help()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -812,6 +833,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"selfdrop-cli {VERSION}")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    p_help = subparsers.add_parser("help", help="Show help for selfdrop or a command")
+    p_help.add_argument("topic", nargs="*", help="Command path, for example: chats create")
+    p_help.set_defaults(func=None, help_topic=True)
 
     p_ping = subparsers.add_parser("ping", parents=[common], help="Check the server and show its id")
     p_ping.set_defaults(func=cmd_ping)
@@ -910,6 +935,8 @@ def main(argv: list[str] | None = None) -> int:
         args.json = False
 
     try:
+        if args.command == "help":
+            return show_help(parser, args.topic)
         if args.command == "config":
             result = args.func(args)
         else:
