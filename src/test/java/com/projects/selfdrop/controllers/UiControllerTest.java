@@ -228,6 +228,49 @@ public class UiControllerTest {
     }
 
     @Test
+    void searchInAChatRendersMatchingItems() throws Exception {
+        when(fileService.search("hello", CHAT_ID, 100)).thenReturn(List.of(textItem(1, "hello")));
+
+        mockMvc.perform(get("/ui/search").param("q", "hello").param("chatId", CHAT_ID))
+                .andExpect(status().isOk())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.TEXT_HTML))
+                .andExpect(content().string(containsString("id=\"item-id-1\"")))
+                .andExpect(content().string(containsString("in this chat")))
+                .andExpect(content().string(not(containsString("across all chats"))));
+
+        verify(fileService).search("hello", CHAT_ID, 100);
+    }
+
+    @Test
+    void globalSearchRendersChatLinks() throws Exception {
+        ChatDto other = new ChatDto(2L, "chat-2", "Work", 901L);
+        when(chatService.getAll()).thenReturn(List.of(CHAT, other));
+        FileDto result = new FileDto(1L, "id-1", "chat-2", "text", "hello", null, null, 5L, 1000L);
+        when(fileService.search("hello", null, 100)).thenReturn(List.of(result));
+
+        mockMvc.perform(get("/ui/search")
+                        .param("q", "hello")
+                        .param("chatId", CHAT_ID)
+                        .param("scope", "global"))
+                .andExpect(status().isOk())
+                .andExpect(content().string(containsString("across all chats")))
+                .andExpect(content().string(containsString("href=\"/?chat=chat-2\"")))
+                .andExpect(content().string(containsString("Work")))
+                .andExpect(content().string(containsString("hello")));
+
+        verify(fileService).search("hello", null, 100);
+    }
+
+    @Test
+    void searchWithoutAQueryReturnsAnEmptyFragment() throws Exception {
+        mockMvc.perform(get("/ui/search"))
+                .andExpect(status().isOk())
+                .andExpect(content().string(containsString("No matches")));
+
+        verify(fileService, never()).search(any(), any(), any());
+    }
+
+    @Test
     void createTextReturnsItemFragmentInTheChat() throws Exception {
         when(fileService.create(any(CreateFileRequest.class))).thenAnswer(invocation -> {
             CreateFileRequest request = invocation.getArgument(0, CreateFileRequest.class);

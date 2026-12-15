@@ -11,6 +11,8 @@ import com.projects.selfdrop.dtos.responses.FileDto;
 public record UiItem(
         Long seq,
         String id,
+        String chatId,
+        String chatName,
         String kind,
         String text,
         String textHtml,
@@ -25,9 +27,15 @@ public record UiItem(
 ) {
 
     public static UiItem from(FileDto item) {
+        return from(item, null);
+    }
+
+    public static UiItem from(FileDto item, String chatName) {
         return new UiItem(
                 item.seq(),
                 item.id(),
+                item.chatId(),
+                chatName,
                 item.kind(),
                 item.text(),
                 UiFormat.linkify(item.text()),

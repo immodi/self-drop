@@ -34,8 +34,14 @@
     const settingsSave = document.getElementById("settings-save");
     const settingsCurrent = document.getElementById("settings-current");
     const settingsCopy = document.getElementById("settings-copy");
+    const searchInput = document.getElementById("search-input");
+    const searchScope = document.getElementById("search-scope");
+    const searchResults = document.getElementById("search-results");
+    const mainContent = document.getElementById("main-content");
 
     let refreshTimer = null;
+    let searchTimer = null;
+    let searchAbort = null;
     let toastTimer = null;
     let uploadHideTimer = null;
     let uploadProgress = 0;
@@ -53,8 +59,79 @@
         window.clearTimeout(refreshTimer);
         refreshTimer = window.setTimeout(() => {
             if (window.htmx) window.htmx.trigger(body, "item-changed");
+            if (searchActive()) scheduleSearch();
         }, 50);
     };
+
+    // ------------------------------------------------------------------ search
+
+    const searchActive = () => Boolean(searchInput && searchInput.value.trim().length > 0);
+
+    const clearSearchResults = () => {
+        window.clearTimeout(searchTimer);
+        searchAbort?.abort();
+        searchAbort = null;
+        if (searchResults) {
+            searchResults.innerHTML = "";
+            searchResults.classList.add("hidden");
+        }
+        mainContent?.classList.remove("hidden");
+    };
+
+    const runSearch = async () => {
+        if (!searchInput || !searchResults || !mainContent) return;
+        const query = searchInput.value.trim();
+        if (!query) {
+            clearSearchResults();
+            return;
+        }
+
+        const scope = searchScope?.value === "global" ? "global" : "chat";
+        const params = new URLSearchParams({ q: query, scope });
+        if (scope === "chat") {
+            const chatId = document.querySelector("#text-form input[name='chatId']")?.value;
+            if (!chatId) return;
+            params.set("chatId", chatId);
+        }
+
+        searchAbort?.abort();
+        const controller = new AbortController();
+        searchAbort = controller;
+
+        try {
+            const response = await fetch("/ui/search?" + params.toString(), {
+                signal: controller.signal,
+                headers: { "Accept": "text/html" }
+            });
+            if (!response.ok) throw new Error("search failed");
+            const html = await response.text();
+            if (controller.signal.aborted) return;
+            searchResults.innerHTML = html;
+            searchResults.classList.remove("hidden");
+            mainContent.classList.add("hidden");
+            restoreLoadedPreviews();
+        } catch (error) {
+            if (error?.name !== "AbortError") showToast("Search failed", true);
+        }
+    };
+
+    const scheduleSearch = () => {
+        if (!searchActive()) {
+            searchAbort?.abort();
+            searchAbort = null;
+            window.clearTimeout(searchTimer);
+            searchTimer = window.setTimeout(() => {
+                if (!searchActive()) clearSearchResults();
+            }, 120);
+            return;
+        }
+        window.clearTimeout(searchTimer);
+        searchTimer = window.setTimeout(runSearch, 220);
+    };
+
+    searchInput?.addEventListener("input", scheduleSearch);
+    searchScope?.addEventListener("change", scheduleSearch);
+    searchInput?.addEventListener("search", scheduleSearch);
 
     // ------------------------------------------------------------------- toast
 
@@ -644,9 +721,12 @@
         }
 
         if (event.detail.successful && elt?.hasAttribute("data-remove-on-success")) {
-            elt.closest("article")?.remove();
+            const article = elt.closest("article");
+            const wrapper = article?.parentElement?.hasAttribute("data-search-result") ? article.parentElement : null;
+            (wrapper || article)?.remove();
             updateCount();
             showToast("Deleted");
+            if (searchActive()) scheduleSearch();
         }
     });
 

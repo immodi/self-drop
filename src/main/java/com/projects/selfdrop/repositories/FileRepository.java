@@ -67,6 +67,34 @@ public class FileRepository implements IFileRepository {
         return jdbcTemplate.query(sql, ROW_MAPPER, chatId, limit);
     }
 
+    public List<File> search(String query, String chatId, int limit) {
+        String pattern = "%" + escapeLike(query) + "%";
+        if (chatId == null) {
+            String sql = """
+                    SELECT %s FROM files
+                    WHERE (text LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\')
+                    ORDER BY created_at DESC, seq DESC
+                    LIMIT ?
+                    """.formatted(COLUMNS);
+            return jdbcTemplate.query(sql, ROW_MAPPER, pattern, pattern, limit);
+        }
+
+        String sql = """
+                SELECT %s FROM files
+                WHERE chat_id = ?
+                  AND (text LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\')
+                ORDER BY created_at DESC, seq DESC
+                LIMIT ?
+                """.formatted(COLUMNS);
+        return jdbcTemplate.query(sql, ROW_MAPPER, chatId, pattern, pattern, limit);
+    }
+
+    private static String escapeLike(String query) {
+        return query.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_");
+    }
+
     public long maxSeq() {
         Long value = jdbcTemplate.queryForObject(
                 "SELECT COALESCE(MAX(seq), 0) FROM files", Long.class);

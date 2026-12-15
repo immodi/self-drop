@@ -269,6 +269,55 @@ public class FileRepositoryTest {
         assertThat(repository.findAll()).hasSize(2);
     }
 
+    // ------------------------------------------------------------------- search
+
+    @Test
+    public void testSearchMatchesTextAndNameCaseInsensitively() {
+        assertThat(repository.search("HELLO", null, 100))
+                .extracting(File::getId)
+                .containsExactly("1");
+        assertThat(repository.search("WORLD", null, 100))
+                .extracting(File::getId)
+                .containsExactly("2");
+    }
+
+    @Test
+    public void testSearchReturnsNewestFirstAndCanBeScopedToAChat() {
+        repository.create(new File("3", "chat-2", "text", "hello from work", null, null, 15L, CREATED_LATE + 100));
+        repository.create(new File("4", "chat-2", "text", "hello again", null, null, 11L, CREATED_LATE));
+
+        assertThat(repository.search("hello", null, 100))
+                .extracting(File::getId)
+                .containsExactly("3", "4", "1");
+        assertThat(repository.search("hello", CHAT_ID, 100))
+                .extracting(File::getId)
+                .containsExactly("1");
+    }
+
+    @Test
+    public void testSearchHonorsTheLimit() {
+        repository.create(new File("3", CHAT_ID, "text", "hello three", null, null, 11L, CREATED_LATE + 100));
+
+        assertThat(repository.search("hello", null, 1))
+                .extracting(File::getId)
+                .containsExactly("3");
+    }
+
+    @Test
+    public void testSearchTreatsWildcardCharactersLiterally() {
+        repository.create(new File("3", CHAT_ID, "text", "100% done", null, null, 9L, CREATED_LATE));
+        repository.create(new File("4", CHAT_ID, "text", "1000 done", null, null, 9L, CREATED_LATE));
+        repository.create(new File("5", CHAT_ID, "text", "a_b", null, null, 3L, CREATED_LATE));
+        repository.create(new File("6", CHAT_ID, "text", "axb", null, null, 3L, CREATED_LATE));
+
+        assertThat(repository.search("100%", null, 100))
+                .extracting(File::getId)
+                .containsExactly("3");
+        assertThat(repository.search("a_b", null, 100))
+                .extracting(File::getId)
+                .containsExactly("5");
+    }
+
     // ---------------------------------------------------------------- deleteById
 
     @Test

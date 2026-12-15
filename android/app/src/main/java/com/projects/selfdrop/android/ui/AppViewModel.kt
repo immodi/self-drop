@@ -67,6 +67,10 @@ data class UiState(
     val differentServer: DiscoveryResult.DifferentServer? = null,
     val pendingShare: SharePayload? = null,
     val workerUrl: String = SettingsStore.DEFAULT_WORKER_URL,
+    val searchQuery: String = "",
+    val searchGlobal: Boolean = false,
+    val searchResults: List<Item> = emptyList(),
+    val searching: Boolean = false,
 )
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
@@ -90,6 +94,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     @Volatile
     private var discoveryJob: Job? = null
+
+    @Volatile
+    private var searchJob: Job? = null
 
     private val maxSeq = AtomicLong(0)
 
@@ -390,24 +397,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (seq != null) maxSeq.updateAndGet { current -> maxOf(current, seq) }
 
         val chatId = event.chatId ?: event.item?.chatId ?: return
-        if (chatId != _state.value.selectedChatId) return
+        if (chatId == _state.value.selectedChatId) {
+            when (event.type) {
+                "item-added", "item-updated" -> {
+                    val item = event.item
+                    if (item != null) upsert(item.copy(chatId = item.chatId ?: chatId))
+                }
 
-        when (event.type) {
-            "item-added", "item-updated" -> {
-                val item = event.item ?: return
-                upsert(item.copy(chatId = item.chatId ?: chatId))
-            }
-
-            "item-deleted" -> {
-                val id = event.id ?: return
-                _state.update { state ->
-                    state.copy(
-                        items = state.items.filterNot { it.id == id },
-                        loadedPreviews = state.loadedPreviews - id,
-                    )
+                "item-deleted" -> {
+                    val id = event.id
+                    if (id != null) {
+                        _state.update { state ->
+                            state.copy(
+                                items = state.items.filterNot { it.id == id },
+                                searchResults = state.searchResults.filterNot { it.id == id },
+                                loadedPreviews = state.loadedPreviews - id,
+                            )
+                        }
+                    }
                 }
             }
         }
+        refreshSearchIfActive()
     }
 
     // ---- Chats -----------------------------------------------------------
@@ -453,7 +464,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val session = _state.value.session ?: return
         if (_state.value.selectedChatId == chatId) return
 
-        _state.update { it.copy(selectedChatId = chatId, items = emptyList()) }
+        searchJob?.cancel()
+        _state.update {
+            it.copy(
+                selectedChatId = chatId,
+                items = emptyList(),
+                searchQuery = "",
+                searchResults = emptyList(),
+                searching = false,
+            )
+        }
         viewModelScope.launch {
             settingsStore.saveSelectedChat(chatId)
             settings = settings.copy(selectedChatId = chatId)
@@ -465,6 +485,50 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
             flushPendingShare()
         }
+    }
+
+    // ---- Search ----------------------------------------------------------
+
+    fun search(query: String, global: Boolean) {
+        val session = _state.value.session
+        searchJob?.cancel()
+        _state.update { it.copy(searchQuery = query, searchGlobal = global) }
+
+        val trimmed = query.trim()
+        if (trimmed.isEmpty() || session == null) {
+            _state.update { it.copy(searchResults = emptyList(), searching = false) }
+            return
+        }
+
+        val chatId = if (global) null else _state.value.selectedChatId
+        searchJob = viewModelScope.launch {
+            delay(250)
+            if (_state.value.session != session) return@launch
+            _state.update { it.copy(searching = true) }
+            try {
+                val results = api.search(session, trimmed, chatId, limit = 100)
+                if (_state.value.session != session ||
+                    _state.value.selectedChatId != chatId && !global ||
+                    _state.value.searchQuery.trim() != trimmed ||
+                    _state.value.searchGlobal != global
+                ) {
+                    return@launch
+                }
+                _state.update { it.copy(searchResults = results, searching = false) }
+            } catch (exception: Exception) {
+                if (exception is CancellationException) throw exception
+                if (_state.value.searchQuery.trim() == trimmed) {
+                    _state.update { it.copy(searching = false) }
+                    notice("Search failed: ${friendly(exception)}")
+                }
+            }
+        }
+    }
+
+    private fun refreshSearchIfActive() {
+        val query = _state.value.searchQuery
+        if (query.isBlank()) return
+        search(query, _state.value.searchGlobal)
     }
 
     fun createChat(name: String) {
@@ -675,6 +739,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 _state.update { state ->
                     state.copy(
                         items = state.items.filterNot { it.id == item.id },
+                        searchResults = state.searchResults.filterNot { it.id == item.id },
                         loadedPreviews = state.loadedPreviews - item.id,
                     )
                 }
@@ -789,6 +854,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         streamJob?.cancel()
         streamJob = null
         discoveryJob?.cancel()
+        searchJob?.cancel()
+        searchJob = null
         maxSeq.set(0)
 
         viewModelScope.launch {
@@ -822,6 +889,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             // including deletes that the server does not replay.
             runCatching { reconcile(session) }
             if (_state.value.session == session) startStream(session)
+            refreshSearchIfActive()
         }
     }
 

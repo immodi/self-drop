@@ -5,6 +5,8 @@ Selfdrop is a small, self-hosted inbox for your own devices. Drop text, links, i
 ## Highlights
 
 - Multiple chat rooms, each with its own timeline of text, links, images, and files
+- Search item text and filenames within a chat or across all chats
+- Standalone dependency-free Python CLI for scripting, uploads, downloads, and browsing
 - Multi-file uploads with streaming writes and atomic renames
 - File downloads streamed straight from disk
 - Built-in responsive web UI served by the backend
@@ -28,6 +30,7 @@ Open the application in a browser and use the built-in chat UI:
 - Drag and drop, paste-a-screenshot, and a multi-file picker
 - New items appear live without a manual refresh
 - Copy, delete, and download actions on every item
+- Search the open chat or all chats, with chat links on global results
 - Connection status with automatic recovery
 - Responsive layout for desktop and phone browsers
 
@@ -125,6 +128,7 @@ Chat objects use `{"seq":1,"id":"<uuid>","name":"General","createdAt":1761300000
 | `GET` | `/file?chatId=<id>` | Items in one chat, oldest first |
 | `GET` | `/file?chatId=<id>&limit=N` | Newest `N` items in one chat (`N` is clamped to 1–100) |
 | `GET` | `/file?chatId=<id>&after=<seq>` | Items in one chat with `seq > <seq>` |
+| `GET` | `/search?q=<text>[&chatId=<id>][&limit=N]` | Search item text and filenames, globally or in one chat |
 | `GET` | `/file/{id}` | One item's metadata |
 | `PUT` | `/file` | Replace an item's kind, text, name, mime, and size |
 | `DELETE` | `/file/{id}` | Remove an item (204 No Content) |
@@ -137,6 +141,20 @@ Chat objects use `{"seq":1,"id":"<uuid>","name":"General","createdAt":1761300000
 | `POST` | `/settings/address` | Save an address override (loopback only) |
 
 `after` takes precedence when both `after` and `limit` are supplied. The `after` response is ordered by sequence; the `limit` response is newest-first. `GET /file` is a bare array, not an envelope. Omitting `chatId` lists every item; passing an unknown `chatId` returns `404`.
+
+### Search
+
+`GET /search?q=<text>` searches text items by their text and file items by their filename:
+
+```bash
+curl 'http://localhost:8080/search?q=hello'
+curl 'http://localhost:8080/search?q=photo&chatId=<chat-id>&limit=20'
+```
+
+- `q` is required and must not be blank (`400` otherwise).
+- Matching is a case-insensitive substring match on `text` and `name`; `%` and `_` are treated literally.
+- Omitting `chatId` searches every chat. Passing an unknown `chatId` returns `404`.
+- Results are full item objects, newest first by `createdAt` then `seq`; `limit` is clamped to 1–100 and defaults to 100.
 
 There is no authentication, CORS, Origin check, storage quota, or automatic expiry. Anyone who can reach port 8080 can read, post, update, and delete items. Keep the server on the LAN.
 
@@ -245,6 +263,7 @@ Jetpack Compose (minSdk 26) and covers the acceptance criteria in
   over `/messages` while the app is in the foreground. Media previews are
   click-to-load, like the web UI, so opening a chat does not fetch them all.
 - Sending text and streaming multi-file uploads with a progress bar.
+- Search within the open chat or across all chats, with chat labels on global results.
 - `ACTION_SEND` / `ACTION_SEND_MULTIPLE` share targets, with WorkManager queuing
   and retry for shared uploads.
 - Resumable downloads with `Range` and a progress bar, saved directly into the
@@ -274,6 +293,30 @@ current limitations.
 
 The backend contract is unchanged. The Android app is still just an HTTP client
 of the same API described below and in [spec.md](spec.md).
+
+## Command-line tool
+
+[`cli/selfdrop`](cli/selfdrop) is a standalone Python 3 script that talks to the same HTTP API. It has no third-party dependencies, streams uploads and downloads, and can be copied anywhere.
+
+```bash
+make cli-install                 # installs ~/.local/bin/selfdrop
+selfdrop --url http://192.168.1.50:8080 ping
+selfdrop config set-url http://192.168.1.50:8080
+selfdrop chats                   # list chats
+selfdrop chats create Work
+selfdrop send -c Work "hello from the CLI"
+selfdrop upload -c Work ./photo.jpg ./notes.pdf
+selfdrop list -c Work            # list chat content
+selfdrop search hello --chat Work
+selfdrop search hello            # global search
+selfdrop get <item-id>
+selfdrop cat <text-item-id>
+selfdrop download <file-id> -o ./downloads/
+selfdrop download <file-id> --resume
+selfdrop delete <item-id>
+```
+
+The server URL comes from `--url`, `SELFDROP_URL`, the config saved by `selfdrop config set-url`, or defaults to `http://localhost:8080`. `--chat` accepts a chat id, a unique id prefix, or a chat name. Use `--json` on any command for raw JSON output, and `selfdrop --help` or `selfdrop <command> --help` for all options.
 
 ## Storage and persistence
 
@@ -321,6 +364,7 @@ A `Makefile` wraps the day-to-day workflows:
 | `make run` | Start the app on `http://localhost:8080/` |
 | `make dev` | Run the app and Tailwind watch mode together |
 | `make jar` | Build the runnable jar used by the desktop launcher |
+| `make cli-install` | Install the standalone `selfdrop` CLI into `~/.local/bin` |
 | `make desktop` | Run Selfdrop in a native window |
 | `make desktop-install` | Install the app-menu entry and icon |
 | `make desktop-uninstall` | Remove the app-menu entry and icon |

@@ -1,0 +1,28 @@
+<div th:fragment="results" xmlns:th="http://www.thymeleaf.org">
+    <p class="text-xs text-slate-400 dark:text-slate-500">
+        <span th:text="${#lists.size(items)}">0</span>
+        <span th:text="${#lists.size(items) == 1 ? 'result' : 'results'}">results</span>
+        for “<span class="font-medium text-slate-600 dark:text-slate-300" th:text="${query}"></span>”
+        <span th:text="${global ? 'across all chats' : 'in this chat'}">in this chat</span>
+    </p>
+
+    <div th:if="${#lists.isEmpty(items)}"
+         class="mt-3 rounded-2xl border border-dashed border-slate-300 bg-white/60 px-6 py-10 text-center dark:border-slate-700 dark:bg-slate-900/40">
+        <p class="text-sm font-medium text-slate-700 dark:text-slate-300">No matches</p>
+        <p class="mt-1 text-sm text-slate-400 dark:text-slate-500">Try a different word or search all chats.</p>
+    </div>
+
+    <div th:if="${not #lists.isEmpty(items)}" class="mt-3 space-y-3">
+        <div th:each="item : ${items}" data-search-result class="space-y-1.5">
+            <a th:if="${global}"
+               th:href="@{/(chat=${item.chatId})}"
+               class="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-200 hover:text-slate-900 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700 dark:hover:text-slate-100">
+                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.7" stroke="currentColor" class="size-3" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M8.625 12a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0H8.25m4.125 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0H12m4.125 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm0 0h-.375M21 12c0 4.556-4.03 8.25-9 8.25a9.764 9.764 0 0 1-2.555-.337A5.972 5.972 0 0 1 5.41 20.97a5.969 5.969 0 0 1-.474-.065 4.48 4.48 0 0 0 .978-2.025c.09-.457-.133-.901-.467-1.226C3.93 16.178 3 14.189 3 12c0-4.556 4.03-8.25 9-8.25s9 3.694 9 8.25Z"/>
+                </svg>
+                <span th:text="${item.chatName != null ? item.chatName : 'Chat'}">General</span>
+            </a>
+            <article th:replace="~{fragments/item :: item(${item})}"></article>
+        </div>
+    </div>
+</div>

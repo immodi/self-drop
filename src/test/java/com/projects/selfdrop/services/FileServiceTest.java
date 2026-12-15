@@ -133,6 +133,53 @@ class FileServiceTest {
                 .hasMessageContaining("missing");
     }
 
+    // ----------------------------------------------------------------- search
+
+    @Test
+    void search_trimsTheQueryAndDefaultsTheLimit() {
+        when(fileRepository.search("hello", null, 100)).thenReturn(List.of(entity("a")));
+
+        assertThat(fileService.search("  hello  ", null, null)).containsExactly(dto(entity("a")));
+        verify(fileRepository).search("hello", null, 100);
+    }
+
+    @Test
+    void search_scopesToAChatWhenGivenOne() {
+        when(chatRepository.existsById(CHAT_ID)).thenReturn(true);
+        when(fileRepository.search("hello", CHAT_ID, 10)).thenReturn(List.of(entity("a")));
+
+        assertThat(fileService.search("hello", CHAT_ID, 10)).containsExactly(dto(entity("a")));
+        verify(fileRepository).search("hello", CHAT_ID, 10);
+    }
+
+    @Test
+    void search_clampsTheLimitToOneThroughOneHundred() {
+        when(fileRepository.search("hello", null, 1)).thenReturn(List.of());
+        when(fileRepository.search("hello", null, 100)).thenReturn(List.of());
+
+        fileService.search("hello", null, 0);
+        fileService.search("hello", null, 1000);
+
+        verify(fileRepository).search("hello", null, 1);
+        verify(fileRepository).search("hello", null, 100);
+    }
+
+    @Test
+    void search_throwsWhenTheChatIsMissing() {
+        when(chatRepository.existsById("missing")).thenReturn(false);
+
+        assertThatThrownBy(() -> fileService.search("hello", "missing", null))
+                .isInstanceOf(ChatNotFoundInDbException.class)
+                .hasMessageContaining("missing");
+        verify(fileRepository, never()).search(any(), any(), any(Integer.class));
+    }
+
+    @Test
+    void search_returnsEmptyForABlankQueryWithoutQuerying() {
+        assertThat(fileService.search("   ", null, null)).isEmpty();
+        verify(fileRepository, never()).search(any(), any(), any(Integer.class));
+    }
+
     // ----------------------------------------------------------------- create
 
     @Test

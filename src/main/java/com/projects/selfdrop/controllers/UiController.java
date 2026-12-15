@@ -26,7 +26,9 @@ import org.springframework.web.bind.annotation.RequestParam;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Serves the browser UI. The page itself is rendered here; htmx then talks to
@@ -90,6 +92,33 @@ class UiController {
                 .map(UiItem::from)
                 .toList());
         return "fragments/timeline :: items";
+    }
+
+    @GetMapping("/ui/search")
+    public String search(
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String chatId,
+            @RequestParam(defaultValue = "chat") String scope,
+            Model model) {
+        String query = q == null ? "" : q.trim();
+        boolean global = "global".equals(scope) || chatId == null;
+        List<FileDto> results = query.isEmpty()
+                ? List.of()
+                : fileService.search(query, global ? null : chatId, 100);
+
+        Map<String, String> chatNames = new LinkedHashMap<>();
+        if (global) {
+            for (ChatDto chat : chatService.getAll()) {
+                chatNames.put(chat.id(), chat.name());
+            }
+        }
+
+        model.addAttribute("query", query);
+        model.addAttribute("global", global);
+        model.addAttribute("items", results.stream()
+                .map(item -> UiItem.from(item, global ? chatNames.get(item.chatId()) : null))
+                .toList());
+        return "fragments/search :: results";
     }
 
     @PostMapping("/ui/text")

@@ -93,6 +93,10 @@ updates the corresponding GitHub release.
   with ExoPlayer in a TextureView. Only one inline video plays at a time, and
   video surfaces are removed while the chat drawer is open so they cannot draw
   over the menu.
+- **Search.** Tap the search icon in the top bar to search the open chat or
+  all chats with `GET /search`. Global results show their chat name and can
+  jump to that chat; results support the same preview, copy, download, and
+  delete actions as the timeline.
 - **Live updates.** One SSE connection on `/messages`, filtered by chat. It
   reconnects with backoff, stops in the background, and reloads the chat on
   resume because deletes and updates are not replayed by the server.

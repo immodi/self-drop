@@ -1,0 +1,930 @@
+#!/usr/bin/env python3
+"""Standalone command-line client for a Selfdrop server.
+
+Uses only the Python standard library: no pip install and no build step.
+Point it at a server with --url, SELFDROP_URL, or `selfdrop config set-url`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import mimetypes
+import os
+import secrets
+import sys
+import urllib.parse
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterable
+
+VERSION = "0.3.0"
+DEFAULT_URL = "http://localhost:8080"
+ENV_URL = "SELFDROP_URL"
+ENV_CONFIG = "SELFDROP_CONFIG"
+
+
+class CliError(Exception):
+    """An error that should be printed without a Python traceback."""
+
+
+class ApiError(CliError):
+    def __init__(self, status: int, body: bytes, headers: dict[str, str]):
+        self.status = status
+        self.headers = headers
+        self.problem: dict[str, Any] | None = None
+        detail = ""
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+            if isinstance(parsed, dict):
+                self.problem = parsed
+                detail = str(parsed.get("detail") or parsed.get("title") or "")
+                errors = parsed.get("errors")
+                if isinstance(errors, dict) and errors:
+                    field_errors = "; ".join(f"{key}: {value}" for key, value in errors.items())
+                    detail = f"{detail} ({field_errors})" if detail else field_errors
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            text = body.decode("utf-8", errors="replace").strip()
+            if text:
+                detail = text[:300]
+        message = f"HTTP {status}"
+        if detail:
+            message += f": {detail}"
+        super().__init__(message)
+
+
+# --------------------------------------------------------------------------- config
+
+
+def config_path() -> Path:
+    override = os.environ.get(ENV_CONFIG)
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".config" / "selfdrop" / "config.json"
+
+
+def load_config() -> dict[str, Any]:
+    path = config_path()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise CliError(f"Could not read {path}: {exc}") from exc
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise CliError(f"{path} is not valid JSON: {exc}") from exc
+    return data if isinstance(data, dict) else {}
+
+
+def save_config(config: dict[str, Any]) -> None:
+    path = config_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except OSError as exc:
+        raise CliError(f"Could not write {path}: {exc}") from exc
+
+
+def normalize_url(raw: str) -> str:
+    value = (raw or "").strip().rstrip("/")
+    parsed = urllib.parse.urlparse(value)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise CliError(f"Invalid server URL {raw!r}; expected http://host:port")
+    return value
+
+
+def resolve_url(args: argparse.Namespace) -> str:
+    explicit = getattr(args, "url", None)
+    if explicit:
+        return normalize_url(explicit)
+    env = os.environ.get(ENV_URL)
+    if env:
+        return normalize_url(env)
+    configured = load_config().get("url")
+    if isinstance(configured, str) and configured.strip():
+        return normalize_url(configured)
+    return DEFAULT_URL
+
+
+# ----------------------------------------------------------------------------- http
+
+
+class Api:
+    def __init__(self, base_url: str):
+        self.base_url = normalize_url(base_url)
+        parsed = urllib.parse.urlparse(self.base_url)
+        self.scheme = parsed.scheme
+        self.host = parsed.hostname or ""
+        self.port = parsed.port
+        self.prefix = parsed.path.rstrip("/")
+
+    def _connection(self, timeout: float | None) -> http.client.HTTPConnection:
+        if self.scheme == "https":
+            return http.client.HTTPSConnection(self.host, self.port, timeout=timeout)
+        return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+
+    def _target(self, path: str, params: dict[str, Any] | None = None) -> str:
+        target = self.prefix + path
+        if params:
+            query = {key: value for key, value in params.items() if value is not None}
+            if query:
+                target += "?" + urllib.parse.urlencode(query)
+        return target
+
+    def _headers(self, headers: dict[str, str] | None) -> dict[str, str]:
+        result = {
+            "Accept": "application/json",
+            "User-Agent": f"selfdrop-cli/{VERSION}",
+        }
+        if headers:
+            result.update(headers)
+        return result
+
+    @staticmethod
+    def _header_map(response: http.client.HTTPResponse) -> dict[str, str]:
+        return {name.lower(): value for name, value in response.getheaders()}
+
+    @staticmethod
+    def _raise_for_status(status: int, headers: dict[str, str], body: bytes) -> None:
+        if not 200 <= status < 300:
+            raise ApiError(status, body, headers)
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: Any = None,
+        body: bytes | str | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float | None = 60,
+    ) -> tuple[int, dict[str, str], bytes]:
+        payload: bytes | None
+        if json_body is not None:
+            payload = json.dumps(json_body).encode("utf-8")
+            headers = {"Content-Type": "application/json", **(headers or {})}
+        elif isinstance(body, str):
+            payload = body.encode("utf-8")
+        else:
+            payload = body
+
+        request_headers = self._headers(headers)
+        if payload is not None:
+            request_headers.setdefault("Content-Length", str(len(payload)))
+
+        target = self._target(path, params)
+        connection = self._connection(timeout)
+        try:
+            connection.request(method, target, body=payload, headers=request_headers)
+            response = connection.getresponse()
+            data = response.read()
+            status = response.status
+            response_headers = self._header_map(response)
+        except OSError as exc:
+            raise CliError(f"Cannot reach {self.base_url}: {exc}") from exc
+        finally:
+            connection.close()
+
+        self._raise_for_status(status, response_headers, data)
+        return status, response_headers, data
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: Any = None,
+        body: bytes | str | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        _, _, data = self.request(
+            method,
+            path,
+            params=params,
+            json_body=json_body,
+            body=body,
+            headers=headers,
+        )
+        if not data:
+            return None
+        try:
+            return json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CliError(f"Server returned invalid JSON: {exc}") from exc
+
+    def upload_files(self, chat_id: str, paths: Iterable[str], timeout: float | None = 300) -> Any:
+        files = [Path(path) for path in paths]
+        if not files:
+            raise CliError("No files to upload.")
+        for file in files:
+            if not file.is_file():
+                raise CliError(f"Not a file: {file}")
+
+        boundary = "----selfdrop-" + secrets.token_hex(16)
+        part_headers: list[bytes] = []
+        total = 0
+        for file in files:
+            size = file.stat().st_size
+            mime = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+            filename = file.name
+            ascii_name = "".join(
+                ch if 32 <= ord(ch) < 127 and ch not in '"\\' else "_"
+                for ch in filename
+            ) or "file"
+            disposition = f'form-data; name="files"; filename="{ascii_name}"'
+            if ascii_name != filename:
+                disposition += "; filename*=UTF-8''" + urllib.parse.quote(filename, safe="")
+            header = (
+                f"--{boundary}\r\n"
+                f"Content-Disposition: {disposition}\r\n"
+                f"Content-Type: {mime}\r\n"
+                f"\r\n"
+            ).encode("utf-8")
+            part_headers.append(header)
+            total += len(header) + size + 2  # trailing CRLF after the file bytes
+
+        closing = f"--{boundary}--\r\n".encode("utf-8")
+        total += len(closing)
+
+        target = self._target("/upload/file", {"chatId": chat_id})
+        request_headers = self._headers({
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Content-Length": str(total),
+        })
+
+        connection = self._connection(timeout)
+        try:
+            connection.putrequest("POST", target)
+            for key, value in request_headers.items():
+                connection.putheader(key, value)
+            connection.endheaders()
+
+            for file, header in zip(files, part_headers):
+                connection.send(header)
+                remaining = file.stat().st_size
+                with file.open("rb") as handle:
+                    while remaining > 0:
+                        chunk = handle.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            raise CliError(f"{file} changed size while uploading")
+                        connection.send(chunk)
+                        remaining -= len(chunk)
+                connection.send(b"\r\n")
+            connection.send(closing)
+
+            response = connection.getresponse()
+            data = response.read()
+            status = response.status
+            response_headers = self._header_map(response)
+        except OSError as exc:
+            raise CliError(f"Cannot reach {self.base_url}: {exc}") from exc
+        finally:
+            connection.close()
+
+        self._raise_for_status(status, response_headers, data)
+        try:
+            return json.loads(data.decode("utf-8")) if data else None
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CliError(f"Server returned invalid JSON: {exc}") from exc
+
+    def download(
+        self,
+        item_id: str,
+        output: str | None,
+        resume: bool,
+    ) -> Path:
+        metadata = None
+        target_path: Path | None = None
+
+        parsed_output = output
+        if parsed_output == "-":
+            raise CliError("Use `selfdrop cat <id>` for text or download to a file path.")
+
+        if parsed_output:
+            candidate = Path(parsed_output).expanduser()
+            if parsed_output.endswith(os.sep) or candidate.is_dir():
+                metadata = self._require_item(item_id)
+                candidate = candidate / sanitize_filename(metadata_name(metadata, item_id))
+            target_path = candidate
+        else:
+            metadata = self._require_item(item_id)
+            target_path = Path(sanitize_filename(metadata_name(metadata, item_id)))
+
+        assert target_path is not None
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        part_path = Path(str(target_path) + ".part")
+
+        existing = part_path.stat().st_size if resume and part_path.exists() else 0
+        headers: dict[str, str] = {"Accept": "*/*"}
+        if existing > 0:
+            headers["Range"] = f"bytes={existing}-"
+
+        connection = self._connection(None)
+        target = self._target(f"/download/{urllib.parse.quote(item_id, safe='')}")
+        try:
+            connection.request("GET", target, headers=self._headers(headers))
+            response = connection.getresponse()
+            status = response.status
+            response_headers = self._header_map(response)
+
+            if status == 416 and existing > 0:
+                total = parse_content_range_total(response_headers.get("content-range"))
+                response.read()
+                if total is not None and total == existing:
+                    os.replace(part_path, target_path)
+                    return target_path
+                body = b""
+                raise ApiError(status, body, response_headers)
+
+            if not 200 <= status < 300:
+                data = response.read()
+                raise ApiError(status, data, response_headers)
+
+            if status == 206 and existing > 0:
+                mode = "ab"
+            else:
+                existing = 0
+                mode = "wb"
+
+            with part_path.open(mode) as handle:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+        except OSError as exc:
+            raise CliError(f"Download failed: {exc}") from exc
+        finally:
+            connection.close()
+
+        os.replace(part_path, target_path)
+        return target_path
+
+    def _require_item(self, item_id: str) -> dict[str, Any]:
+        item = self.request_json("GET", f"/file/{urllib.parse.quote(item_id, safe='')}")
+        if not isinstance(item, dict):
+            raise CliError(f"Unexpected response for item {item_id}")
+        return item
+
+
+# ------------------------------------------------------------------------ formatting
+
+
+def metadata_name(item: dict[str, Any], fallback: str) -> str:
+    name = item.get("name")
+    return name if isinstance(name, str) and name.strip() else fallback
+
+
+def sanitize_filename(name: str) -> str:
+    name = name.replace("\\", "/").split("/")[-1]
+    cleaned = "".join(ch if ord(ch) >= 32 and ch not in '<>:"/\\|?*' else "_" for ch in name).strip(" .")
+    return cleaned[:180] or "download"
+
+
+def parse_content_range_total(value: str | None) -> int | None:
+    if not value:
+        return None
+    try:
+        return int(value.rsplit("/", 1)[-1])
+    except ValueError:
+        return None
+
+
+def format_timestamp(value: Any) -> str:
+    try:
+        return datetime.fromtimestamp(int(value)).astimezone().strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError, OSError):
+        return ""
+
+
+def format_size(value: Any) -> str:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return ""
+    if number < 0:
+        return ""
+    if number < 1024:
+        return f"{number} B"
+    units = ["KB", "MB", "GB", "TB"]
+    amount = float(number)
+    unit = -1
+    while amount >= 1024 and unit < len(units) - 1:
+        amount /= 1024
+        unit += 1
+    return f"{amount:.0f} {units[unit]}" if amount >= 10 else f"{amount:.1f} {units[unit]}"
+
+
+def one_line(text: str, limit: int = 88) -> str:
+    collapsed = " ".join(text.replace("\r", " ").replace("\n", " ").split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 1] + "…"
+
+
+def item_summary(item: dict[str, Any]) -> str:
+    kind = item.get("kind")
+    if kind == "text":
+        return one_line(str(item.get("text") or ""))
+    name = item.get("name") or "(unnamed)"
+    size = format_size(item.get("size"))
+    return f"{name} · {size}" if size else str(name)
+
+
+def print_json(data: Any) -> None:
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def print_table(headers: list[str], rows: list[list[str]]) -> None:
+    if not rows:
+        print("(none)")
+        return
+    widths = [len(header) for header in headers]
+    for row in rows:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], len(cell))
+    lines = ["  ".join(header.ljust(widths[i]) for i, header in enumerate(headers)).rstrip()]
+    lines.append("  ".join("-" * widths[i] for i in range(len(headers))))
+    for row in rows:
+        lines.append("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip())
+    print("\n".join(lines))
+
+
+def print_chats(chats: list[dict[str, Any]]) -> None:
+    rows = [
+        [
+            str(chat.get("id") or ""),
+            str(chat.get("name") or ""),
+            format_timestamp(chat.get("createdAt")),
+        ]
+        for chat in chats
+    ]
+    print_table(["ID", "NAME", "CREATED"], rows)
+
+
+def print_items(
+    items: list[dict[str, Any]],
+    chat_names: dict[str, str] | None = None,
+) -> None:
+    if not items:
+        print("(no items)")
+        return
+    headers = ["SEQ", "ID", "KIND", "CREATED", "CONTENT"]
+    if chat_names is not None:
+        headers.insert(4, "CHAT")
+    rows: list[list[str]] = []
+    for item in items:
+        row = [
+            str(item.get("seq") or ""),
+            str(item.get("id") or ""),
+            str(item.get("kind") or ""),
+            format_timestamp(item.get("createdAt")),
+        ]
+        if chat_names is not None:
+            chat_id = str(item.get("chatId") or "")
+            row.append(chat_names.get(chat_id, chat_id))
+        row.append(item_summary(item))
+        rows.append(row)
+    print_table(headers, rows)
+
+
+# ------------------------------------------------------------------------ commands
+
+
+def fetch_chats(api: Api) -> list[dict[str, Any]]:
+    chats = api.request_json("GET", "/chat")
+    return chats if isinstance(chats, list) else []
+
+
+def resolve_chat(api: Api, reference: str | None, *, required: bool = True) -> dict[str, Any] | None:
+    chats = fetch_chats(api)
+    if reference is None:
+        if len(chats) == 1:
+            return chats[0]
+        if not required:
+            return None
+        if not chats:
+            raise CliError("No chats exist yet. Create one with `selfdrop chats create General`.")
+        names = ", ".join(f"{chat.get('name')} ({chat.get('id')})" for chat in chats)
+        raise CliError(f"Choose a chat with --chat <name-or-id>. Available: {names}")
+
+    ref = reference.strip()
+    for chat in chats:
+        if chat.get("id") == ref:
+            return chat
+    matches = [
+        chat for chat in chats
+        if str(chat.get("name") or "").casefold() == ref.casefold()
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise CliError(f"More than one chat is named {ref!r}; use its id instead.")
+    prefix_matches = [chat for chat in chats if str(chat.get("id") or "").startswith(ref)]
+    if len(prefix_matches) == 1:
+        return prefix_matches[0]
+    if len(prefix_matches) > 1:
+        raise CliError(f"{ref!r} matches more than one chat id.")
+    raise CliError(f"No chat matches {ref!r}.")
+
+
+def cmd_ping(args: argparse.Namespace, api: Api) -> Any:
+    result = api.request_json("GET", "/ping")
+    if args.json:
+        return result
+    print(f"Server is reachable at {api.base_url}")
+    if isinstance(result, dict):
+        print(f"Server id: {result.get('id', '')}")
+    return None
+
+
+def cmd_chats(args: argparse.Namespace, api: Api) -> Any:
+    action = getattr(args, "chats_action", "list")
+    if action == "create":
+        name = " ".join(args.name).strip()
+        if not name:
+            raise CliError("Chat name must not be blank.")
+        created = api.request_json("POST", "/chat", json_body={"name": name})
+        if args.json:
+            return created
+        print(f"Created chat {created.get('name')} ({created.get('id')})")
+        return None
+
+    if action == "rename":
+        chat = resolve_chat(api, args.chat_id)
+        name = " ".join(args.name).strip()
+        if not name:
+            raise CliError("Chat name must not be blank.")
+        updated = api.request_json(
+            "PUT",
+            "/chat",
+            json_body={"id": chat.get("id"), "name": name},
+        )
+        if args.json:
+            return updated
+        print(f"Renamed chat {chat.get('id')} to {updated.get('name')}")
+        return None
+
+    if action == "delete":
+        chat = resolve_chat(api, args.chat_id)
+        api.request("DELETE", f"/chat/{urllib.parse.quote(str(chat.get('id')), safe='')}")
+        if args.json:
+            return {"deleted": chat.get("id")}
+        print(f"Deleted chat {chat.get('name')} ({chat.get('id')})")
+        return None
+
+    chats = fetch_chats(api)
+    if args.json:
+        return chats
+    print_chats(chats)
+    return None
+
+
+def cmd_list(args: argparse.Namespace, api: Api) -> Any:
+    chat = None
+    if args.chat:
+        chat = resolve_chat(api, args.chat)
+    params: dict[str, Any] = {}
+    if chat is not None:
+        params["chatId"] = chat.get("id")
+    if args.after is not None:
+        params["after"] = args.after
+    if args.limit is not None:
+        params["limit"] = args.limit
+
+    items = api.request_json("GET", "/file", params=params)
+    items = items if isinstance(items, list) else []
+    if args.json:
+        return items
+
+    chat_names = None
+    if chat is None:
+        chat_names = {
+            str(item.get("id")): str(item.get("name"))
+            for item in fetch_chats(api)
+        }
+    print_items(items, chat_names)
+    return None
+
+
+def cmd_get(args: argparse.Namespace, api: Api) -> Any:
+    item = api.request_json("GET", f"/file/{urllib.parse.quote(args.id, safe='')}")
+    if args.json:
+        return item
+    print(f"id:        {item.get('id')}")
+    print(f"seq:       {item.get('seq')}")
+    print(f"chatId:    {item.get('chatId')}")
+    print(f"kind:      {item.get('kind')}")
+    print(f"createdAt: {item.get('createdAt')} ({format_timestamp(item.get('createdAt'))})")
+    print(f"size:      {item.get('size')} ({format_size(item.get('size'))})")
+    if item.get("name") is not None:
+        print(f"name:      {item.get('name')}")
+    if item.get("mime") is not None:
+        print(f"mime:      {item.get('mime')}")
+    if item.get("text") is not None:
+        print("text:")
+        print(item.get("text"))
+    return None
+
+
+def cmd_cat(args: argparse.Namespace, api: Api) -> Any:
+    item = api.request_json("GET", f"/file/{urllib.parse.quote(args.id, safe='')}")
+    if args.json:
+        return item
+    if item.get("kind") != "text" or item.get("text") is None:
+        raise CliError(
+            f"Item {args.id} is not a text item; use `selfdrop download {args.id}`."
+        )
+    sys.stdout.write(str(item.get("text")))
+    if not str(item.get("text")).endswith("\n"):
+        sys.stdout.write("\n")
+    return None
+
+
+def read_text_argument(parts: list[str]) -> str:
+    if len(parts) == 1 and parts[0] == "-":
+        return sys.stdin.read()
+    return " ".join(parts)
+
+
+def cmd_send(args: argparse.Namespace, api: Api) -> Any:
+    text = read_text_argument(args.text)
+    if not text:
+        raise CliError("Text must not be empty.")
+    chat = resolve_chat(api, args.chat)
+    assert chat is not None
+    chat_id = str(chat.get("id"))
+    status, headers, data = api.request(
+        "POST",
+        "/upload/text",
+        params={"chatId": chat_id},
+        body=text,
+        headers={"Content-Type": "text/plain; charset=utf-8"},
+    )
+    location = headers.get("location")
+    if not location:
+        if args.json:
+            return json.loads(data.decode("utf-8")) if data else None
+        print("Sent text.")
+        return None
+    item_id = location.rsplit("/", 1)[-1]
+    item = api.request_json("GET", f"/file/{urllib.parse.quote(item_id, safe='')}")
+    if args.json:
+        return item
+    print(f"Sent text item {item.get('id')} (seq {item.get('seq')}) in {chat.get('name')}")
+    return None
+
+
+def cmd_upload(args: argparse.Namespace, api: Api) -> Any:
+    chat = resolve_chat(api, args.chat)
+    assert chat is not None
+    created = api.upload_files(str(chat.get("id")), args.files)
+    items = created if isinstance(created, list) else []
+    if args.json:
+        return items
+    if not items:
+        print("No files were uploaded (empty files are skipped).")
+        return None
+    print_items(items)
+    print(f"Uploaded {len(items)} file(s) to {chat.get('name')}")
+    return None
+
+
+def cmd_download(args: argparse.Namespace, api: Api) -> Any:
+    saved = api.download(args.id, args.output, args.resume)
+    if args.json:
+        return {"id": args.id, "path": str(saved), "size": saved.stat().st_size}
+    print(f"Saved {saved}")
+    return None
+
+
+def cmd_search(args: argparse.Namespace, api: Api) -> Any:
+    query = " ".join(args.query).strip()
+    if not query:
+        raise CliError("Search query must not be blank.")
+    if args.chat and args.global_search:
+        raise CliError("Use either --chat <chat> or --global, not both.")
+    chat = resolve_chat(api, args.chat) if args.chat else None
+    params: dict[str, Any] = {"q": query}
+    if chat is not None:
+        params["chatId"] = chat.get("id")
+    if args.limit is not None:
+        params["limit"] = args.limit
+
+    items = api.request_json("GET", "/search", params=params)
+    items = items if isinstance(items, list) else []
+    if args.json:
+        return items
+
+    chat_names = None
+    if chat is None:
+        chat_names = {
+            str(entry.get("id")): str(entry.get("name"))
+            for entry in fetch_chats(api)
+        }
+    print_items(items, chat_names)
+    return None
+
+
+def cmd_delete(args: argparse.Namespace, api: Api) -> Any:
+    api.request("DELETE", f"/file/{urllib.parse.quote(args.id, safe='')}")
+    if args.json:
+        return {"deleted": args.id}
+    print(f"Deleted {args.id}")
+    return None
+
+
+def cmd_url(args: argparse.Namespace, api: Api) -> Any:
+    url = f"{api.base_url}/download/{urllib.parse.quote(args.id, safe='')}"
+    if args.json:
+        return {"url": url}
+    print(url)
+    return None
+
+
+def cmd_config_show(args: argparse.Namespace) -> Any:
+    url = resolve_url(args)
+    path = config_path()
+    if args.json:
+        return {"url": url, "configPath": str(path)}
+    print(f"URL:    {url}")
+    print(f"Config: {path}")
+    env = os.environ.get(ENV_URL)
+    if env and not getattr(args, "url", None):
+        print(f"(SELFDROP_URL is set to {env})")
+    return None
+
+
+def cmd_config_set_url(args: argparse.Namespace) -> Any:
+    url = normalize_url(args.target_url)
+    config = load_config()
+    config["url"] = url
+    save_config(config)
+    if args.json:
+        return {"url": url, "configPath": str(config_path())}
+    print(f"Saved server URL {url} to {config_path()}")
+    return None
+
+
+def cmd_config_clear_url(args: argparse.Namespace) -> Any:
+    config = load_config()
+    config.pop("url", None)
+    save_config(config)
+    if args.json:
+        return {"url": None, "configPath": str(config_path())}
+    print(f"Cleared saved server URL in {config_path()}")
+    return None
+
+
+# ----------------------------------------------------------------------------- cli
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "-u", "--url",
+        default=argparse.SUPPRESS,
+        metavar="URL",
+        help="Selfdrop server URL (default: SELFDROP_URL, config, or http://localhost:8080)",
+    )
+    common.add_argument(
+        "-j", "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Print machine-readable JSON instead of a table",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="selfdrop",
+        description="Upload, download, browse, and search a Selfdrop server.",
+        parents=[common],
+    )
+    parser.add_argument("--version", action="version", version=f"selfdrop-cli {VERSION}")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    p_ping = subparsers.add_parser("ping", parents=[common], help="Check the server and show its id")
+    p_ping.set_defaults(func=cmd_ping)
+
+    p_chats = subparsers.add_parser("chats", parents=[common], help="List, create, rename, or delete chats")
+    p_chats.set_defaults(func=cmd_chats, chats_action="list")
+    chat_sub = p_chats.add_subparsers(dest="chats_action")
+    p_chat_create = chat_sub.add_parser("create", parents=[common], help="Create a chat")
+    p_chat_create.add_argument("name", nargs="+", help="Chat name")
+    p_chat_create.set_defaults(func=cmd_chats, chats_action="create")
+    p_chat_rename = chat_sub.add_parser("rename", parents=[common], help="Rename a chat")
+    p_chat_rename.add_argument("chat_id", help="Chat id (or unique name)"
+    )
+    p_chat_rename.add_argument("name", nargs="+", help="New chat name")
+    p_chat_rename.set_defaults(func=cmd_chats, chats_action="rename")
+    p_chat_delete = chat_sub.add_parser("delete", parents=[common], help="Delete a chat and its items")
+    p_chat_delete.add_argument("chat_id", help="Chat id (or unique name)")
+    p_chat_delete.set_defaults(func=cmd_chats, chats_action="delete")
+
+    p_list = subparsers.add_parser(
+        "list", aliases=["ls"], parents=[common],
+        help="List chat content (all chats, or --chat one chat)",
+    )
+    p_list.add_argument("-c", "--chat", help="Chat id or name")
+    p_list.add_argument("-n", "--limit", type=int, help="Newest N items (1-100)")
+    p_list.add_argument("--after", type=int, help="Items with seq greater than this")
+    p_list.set_defaults(func=cmd_list)
+
+    p_get = subparsers.add_parser("get", parents=[common], help="Show one item's metadata")
+    p_get.add_argument("id", help="Item id")
+    p_get.set_defaults(func=cmd_get)
+
+    p_cat = subparsers.add_parser("cat", parents=[common], help="Print a text item's content")
+    p_cat.add_argument("id", help="Item id")
+    p_cat.set_defaults(func=cmd_cat)
+
+    p_send = subparsers.add_parser(
+        "send", aliases=["text"], parents=[common],
+        help="Send text to a chat (use - to read stdin)",
+    )
+    p_send.add_argument("-c", "--chat", help="Chat id or name (defaults when there is one chat)")
+    p_send.add_argument("text", nargs="+", help="Text to send, or - for stdin")
+    p_send.set_defaults(func=cmd_send)
+
+    p_upload = subparsers.add_parser("upload", parents=[common], help="Upload one or more files")
+    p_upload.add_argument("-c", "--chat", help="Chat id or name (defaults when there is one chat)")
+    p_upload.add_argument("files", nargs="+", help="Files to upload")
+    p_upload.set_defaults(func=cmd_upload)
+
+    p_download = subparsers.add_parser(
+        "download", aliases=["dl"], parents=[common],
+        help="Download a file item",
+    )
+    p_download.add_argument("id", help="Item id")
+    p_download.add_argument("-o", "--output", help="Output file (or existing directory)")
+    p_download.add_argument("--resume", action="store_true", help="Resume a partial .part download")
+    p_download.set_defaults(func=cmd_download)
+
+    p_search = subparsers.add_parser("search", parents=[common], help="Search item text and filenames")
+    p_search.add_argument("query", nargs="+", help="Text to search for")
+    p_search.add_argument("-c", "--chat", help="Only search this chat (id or name)")
+    p_search.add_argument("-g", "--global", dest="global_search", action="store_true",
+                          help="Search all chats (the default)")
+    p_search.add_argument("-n", "--limit", type=int, help="Maximum results (1-100)")
+    p_search.set_defaults(func=cmd_search)
+
+    p_delete = subparsers.add_parser(
+        "delete", aliases=["rm"], parents=[common],
+        help="Delete one item",
+    )
+    p_delete.add_argument("id", help="Item id")
+    p_delete.set_defaults(func=cmd_delete)
+
+    p_url = subparsers.add_parser("url", parents=[common], help="Print an item's download URL")
+    p_url.add_argument("id", help="Item id")
+    p_url.set_defaults(func=cmd_url)
+
+    p_config = subparsers.add_parser("config", parents=[common], help="Show or change the default server URL")
+    p_config.set_defaults(func=cmd_config_show)
+    config_sub = p_config.add_subparsers(dest="config_command")
+    p_config_show = config_sub.add_parser("show", parents=[common], help="Show the effective URL")
+    p_config_show.set_defaults(func=cmd_config_show, config_command="show")
+    p_config_set = config_sub.add_parser("set-url", parents=[common], help="Save a default server URL")
+    p_config_set.add_argument("target_url", help="http://host:port")
+    p_config_set.set_defaults(func=cmd_config_set_url, config_command="set-url")
+    p_config_clear = config_sub.add_parser("clear-url", parents=[common], help="Remove the saved URL")
+    p_config_clear.set_defaults(func=cmd_config_clear_url, config_command="clear-url")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not hasattr(args, "json"):
+        args.json = False
+
+    try:
+        if args.command == "config":
+            result = args.func(args)
+        else:
+            api = Api(resolve_url(args))
+            result = args.func(args, api)
+        if args.json and result is not None:
+            print_json(result)
+        return 0
+    except CliError as exc:
+        print(f"selfdrop: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("selfdrop: interrupted", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

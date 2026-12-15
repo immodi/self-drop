@@ -86,6 +86,31 @@ class SelfdropApiTest {
     }
 
     @Test
+    fun searchSendsQueryAndOptionalChatScope() = runBlocking {
+        server.enqueue(json("""[${itemJson("item-1", "hello world")}]"""))
+
+        val results = api.search(session(), "hello world", chatId = "chat-1", limit = 5)
+
+        assertEquals(listOf("item-1"), results.map { it.id })
+        val request = server.takeRequest()
+        assertEquals("/search", request.requestUrl?.encodedPath)
+        assertEquals("hello world", request.requestUrl?.queryParameter("q"))
+        assertEquals("chat-1", request.requestUrl?.queryParameter("chatId"))
+        assertEquals("5", request.requestUrl?.queryParameter("limit"))
+    }
+
+    @Test
+    fun globalSearchOmitsChatId() = runBlocking {
+        server.enqueue(json("[]"))
+
+        api.search(session(), "hello")
+
+        val request = server.takeRequest()
+        assertEquals("hello", request.requestUrl?.queryParameter("q"))
+        assertEquals(null, request.requestUrl?.queryParameter("chatId"))
+    }
+
+    @Test
     fun problemDetailIsSurfaced() = runBlocking {
         server.enqueue(
             MockResponse()

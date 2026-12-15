@@ -13,6 +13,7 @@ public interface IFileService {
     List<FileDto> findSinceByChat(String chatId, long seq);
     List<FileDto> findLatest(int n);
     List<FileDto> findLatestByChat(String chatId, int n);
+    List<FileDto> search(String query, String chatId, Integer limit);
     long maxSeq();
     FileDto create(CreateFileRequest request);
     FileDto update(UpdateFileRequest request);

@@ -34,6 +34,7 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -42,11 +43,13 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -100,6 +103,7 @@ fun ChatScreen(
     var chatToRename by remember { mutableStateOf<Chat?>(null) }
     var chatToDelete by remember { mutableStateOf<Chat?>(null) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
     var previewItem by remember { mutableStateOf<Item?>(null) }
     var pendingDownload by remember { mutableStateOf<Pair<Item, Boolean>?>(null) }
     val context = LocalContext.current
@@ -145,6 +149,8 @@ fun ChatScreen(
                 ChatDrawer(
                     state = state,
                     onSelect = { chatId ->
+                        viewModel.search("", state.searchGlobal)
+                        searchOpen = false
                         viewModel.selectChat(chatId)
                         scope.launch { drawerState.close() }
                     },
@@ -184,13 +190,32 @@ fun ChatScreen(
                         }
                     },
                     actions = {
+                        IconButton(
+                            onClick = {
+                                if (searchOpen) {
+                                    viewModel.search("", state.searchGlobal)
+                                    searchOpen = false
+                                } else {
+                                    searchOpen = true
+                                }
+                            },
+                        ) {
+                            Icon(
+                                imageVector = if (searchOpen) Icons.Outlined.Close else Icons.Outlined.Search,
+                                contentDescription = if (searchOpen) "Close search" else "Search",
+                            )
+                        }
                         IconButton(onClick = { settingsOpen = true }) {
                             Icon(Icons.Outlined.Settings, contentDescription = "Server settings")
                         }
                     },
                 )
             },
-            bottomBar = { Composer(state, viewModel) },
+            bottomBar = {
+                if (!searchOpen || state.searchQuery.isBlank()) {
+                    Composer(state, viewModel)
+                }
+            },
             snackbarHost = { SnackbarHost(snackbarHostState) },
         ) { padding ->
             Column(
@@ -201,13 +226,31 @@ fun ChatScreen(
                 if (state.connection !is ConnectionState.Live) {
                     ConnectionBanner(state.connection, viewModel)
                 }
-                Timeline(
-                    state = state,
-                    viewModel = viewModel,
-                    onImageClick = { previewItem = it },
-                    onDownload = downloadWithPermission,
-                    videosSuppressed = videosSuppressed,
-                )
+                if (searchOpen) {
+                    SearchBar(state, viewModel)
+                }
+                if (searchOpen && state.searchQuery.isNotBlank()) {
+                    SearchResults(
+                        state = state,
+                        viewModel = viewModel,
+                        onImageClick = { previewItem = it },
+                        onDownload = downloadWithPermission,
+                        onOpenChat = { chatId ->
+                            viewModel.search("", state.searchGlobal)
+                            viewModel.selectChat(chatId)
+                            searchOpen = false
+                        },
+                        videosSuppressed = videosSuppressed,
+                    )
+                } else {
+                    Timeline(
+                        state = state,
+                        viewModel = viewModel,
+                        onImageClick = { previewItem = it },
+                        onDownload = downloadWithPermission,
+                        videosSuppressed = videosSuppressed,
+                    )
+                }
             }
         }
     }
@@ -217,6 +260,8 @@ fun ChatScreen(
             onDismiss = { newChatOpen = false },
             onCreate = { name ->
                 newChatOpen = false
+                viewModel.search("", state.searchGlobal)
+                searchOpen = false
                 viewModel.createChat(name)
             },
         )
@@ -279,6 +324,57 @@ fun ChatScreen(
             session = state.session,
             onDismiss = { previewItem = null },
         )
+    }
+}
+
+@Composable
+private fun SearchBar(state: UiState, viewModel: AppViewModel) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+    ) {
+        OutlinedTextField(
+            value = state.searchQuery,
+            onValueChange = { viewModel.search(it, state.searchGlobal) },
+            modifier = Modifier.fillMaxWidth(),
+            placeholder = { Text("Search messages and files") },
+            singleLine = true,
+            shape = RoundedCornerShape(24.dp),
+            leadingIcon = {
+                Icon(Icons.Outlined.Search, contentDescription = null)
+            },
+            trailingIcon = if (state.searchQuery.isNotEmpty()) {
+                {
+                    IconButton(onClick = { viewModel.search("", state.searchGlobal) }) {
+                        Icon(Icons.Outlined.Close, contentDescription = "Clear search")
+                    }
+                }
+            } else {
+                null
+            },
+        )
+        Spacer(Modifier.height(6.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            FilterChip(
+                selected = !state.searchGlobal,
+                onClick = { viewModel.search(state.searchQuery, false) },
+                label = { Text("This chat") },
+            )
+            Spacer(Modifier.width(8.dp))
+            FilterChip(
+                selected = state.searchGlobal,
+                onClick = { viewModel.search(state.searchQuery, true) },
+                label = { Text("All chats") },
+            )
+        }
+        if (state.searching) {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+            )
+        }
     }
 }
 

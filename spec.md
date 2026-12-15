@@ -1,6 +1,6 @@
 # Selfdrop API and Android Client Specification
 
-*Status: implemented backend, rev 4, 2026-11-02.*
+*Status: implemented backend, rev 5, 2026-12-15.*
 
 This document is the source of truth for a client that talks to a Selfdrop
 server. It describes the HTTP API, the SSE stream, discovery, pairing, and the
@@ -17,7 +17,7 @@ differ, the code wins; update this document when the API changes.
 Selfdrop is a self-hosted inbox for text, links, images, and arbitrary files.
 One Spring Boot process serves:
 
-- a JSON API under `/chat`, `/file`, `/upload`, `/download`, `/preview`, and `/ping`
+- a JSON API under `/chat`, `/file`, `/search`, `/upload`, `/download`, `/preview`, and `/ping`
 - a live-update SSE stream at `/messages`
 - a server-rendered browser UI at `/`
 - a pairing page at `/pair`
@@ -46,7 +46,8 @@ curl / other clients ──────┘                   ├─ SQLite: /app
 |---|---|
 | Backend | JSON API, SSE, file storage, browser UI, LAN address detection, Worker publisher, `/pair`, `/settings` |
 | Rendezvous Worker | Public read of the current `{ url, id, updated }` record; token-protected write |
-| Android app | Share target, timeline, live updates, discovery, QR pairing, upload/download |
+| Android app | Share target, timeline, live updates, discovery, QR pairing, upload/download, search |
+| CLI (`cli/selfdrop`) | Standalone Python client for scripting: chats, upload, list, search, download |
 
 The backend binds `0.0.0.0:8080`. In Docker it uses host networking so the
 resolver can see the host's real LAN interfaces.
@@ -173,6 +174,7 @@ JSON unless stated otherwise.
 | `PUT` | `/chat` | Rename a chat |
 | `DELETE` | `/chat/{id}` | Delete a chat and its items |
 | `GET` | `/file` | List items (`chatId`, `after`, `limit`) |
+| `GET` | `/search` | Search item text and filenames (`q`, optional `chatId`, `limit`) |
 | `GET` | `/file/{id}` | One item |
 | `PUT` | `/file` | Update item metadata |
 | `DELETE` | `/file/{id}` | Delete item |
@@ -274,6 +276,27 @@ GET /file?chatId=3c1d8d7a-5f60-4a7d-9f2e-1b6a0c4d8e21&limit=50
 For an open chat, use `GET /file?chatId=<id>`. For a recent-items shortcut, use
 `GET /file?chatId=<id>&limit=...` and reverse the array in the client if the UI
 is oldest-first. For catch-up, use `GET /file?chatId=<id>&after=<lastSeq>`.
+
+### 5.2a `GET /search`
+
+Searches items by their text content and filename.
+
+| Query | Behavior |
+|---|---|
+| `q=<text>` | Required, non-blank search text |
+| `chatId=<id>` | Optional; restrict results to one chat; unknown chat returns `404` |
+| `limit=<n>` | Optional; maximum results, clamped to 1–100, default 100 |
+
+- Matching is a case-insensitive substring match against `text` and `name`. SQL wildcard characters (`%`, `_`) are matched literally.
+- Results use the normal item shape (section 4) as a bare JSON array, not an envelope.
+- Results are ordered newest-first by `createdAt` descending, then `seq` descending.
+- Every match includes `chatId`; global callers can resolve chat names with `GET /chat`.
+- A blank or missing `q` returns `400`; a non-numeric `limit` returns `400`.
+
+```http
+GET /search?q=hello
+GET /search?q=photo&chatId=3c1d8d7a-5f60-4a7d-9f2e-1b6a0c4d8e21&limit=20
+```
 
 ### 5.3 `GET /file/{id}`
 
@@ -650,6 +673,7 @@ an HTML explanation for remote clients. Android does not need this page.
 |---|---|---|
 | `GET` | `/` | Chat page (`?chat=<id>` selects a chat) |
 | `GET` | `/ui/timeline` | Timeline HTML fragment (`chatId` required) |
+| `GET` | `/ui/search` | Search results HTML fragment (`q`, `chatId`, `scope=chat\|global`) |
 | `POST` | `/ui/text` | Form-encoded text create for htmx (`chatId` required) |
 | `POST` | `/ui/chat` | Create a chat from a form `name` field |
 | `POST` | `/ui/chat/{id}/rename` | Rename a chat from a form `name` field, then redirect to it |
@@ -669,6 +693,11 @@ as an overlay on phones and toggles it in place on wider screens; the sidebar
 state is remembered in `localStorage`. Each sidebar row selects the chat,
 edits its name inline through `POST /ui/chat/{id}/rename`, or deletes it.
 `POST /ui/chat` is used by the "New chat" button with the name `New chat`.
+
+The search bar above the timeline queries `GET /ui/search` as you type. Its
+scope selector searches either the open chat or all chats; global results show
+the owning chat as a link back to that chat. Search results refresh from the
+SSE stream and include the same item actions as the timeline.
 
 The last opened chat is remembered in the `selfdrop_chat` cookie (one year,
 `Path=/`, `HttpOnly`, `SameSite=Lax`). `GET /` without `?chat=` reopens that
@@ -934,6 +963,9 @@ Rules:
 - Open `/messages?since=<highest seq>` while the app is in the foreground.
 - Handle `item-added`, `item-updated`, and `item-deleted` by id. Filter events
   by the top-level `chatId` (it is present for deletes too) for the open chat.
+- Search with `GET /search?q=...` across all chats, or add `chatId=<id>` for
+  the open chat. Show chat labels on global results; refresh active searches
+  when items change.
 - Treat `heartbeat` as a liveness signal and update the connection status.
 - Reconnect with exponential backoff. On every reconnect or foreground resume,
   reload `GET /file` to reconcile deletes and updates that happened while
@@ -1121,6 +1153,8 @@ namespace. See `worker/README.md` for deployment. The backend needs
 - The timeline loads with `GET /file`, renders text/images/files, updates live
   over `/messages` while in the foreground, and only fetches media previews
   after the user asks for them.
+- Search works within the open chat and across all chats, and results can be
+  acted on like timeline items.
 - Deleting an item removes it locally and on other clients.
 - Downloading a file works, shows progress, can resume after interruption, and
   lands directly in the phone's public `Downloads` folder.

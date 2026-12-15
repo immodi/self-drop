@@ -18,6 +18,7 @@ DESKTOP_ICON ?= $(ICON_DIR)/io.selfdrop.Selfdrop.svg
 JAVA ?= $(shell command -v java)
 SERVICE_DIR ?= $(HOME)/.config/systemd/user
 SERVICE_FILE ?= $(SERVICE_DIR)/selfdrop.service
+CLI_BIN ?= $(HOME)/.local/bin
 
 TAILWIND_VERSION ?= 4.3.3
 TAILWIND_INPUT ?= tailwind/input.css
@@ -28,7 +29,8 @@ TAILWIND_CACHE ?= $(HOME)/.cache/selfdrop/tailwind-$(TAILWIND_VERSION)
 
 .PHONY: help tailwind-deps css css-watch build test check run dev jar desktop desktop-install desktop-uninstall \
 	service-install service-uninstall image image-full clean clean-data clean-tailwind \
-	android-image android-build android-release android-test android-lint android-install android-clean android-shell
+	android-image android-build android-release android-test android-lint android-install android-clean android-shell \
+	cli-install
 
 ## Show the available targets.
 help:
@@ -44,6 +46,7 @@ help:
 	@echo "  make run             Start the application on http://localhost:8080/"
 	@echo "  make dev             Run css-watch and the application together"
 	@echo "  make jar             Build the runnable jar used by the desktop launcher"
+	@echo "  make cli-install     Install the selfdrop CLI into ~/.local/bin"
 	@echo "  make desktop         Run Selfdrop in a native window"
 	@echo "  make desktop-install Install the app menu entry and icon"
 	@echo "  make desktop-uninstall Remove the app menu entry and icon"
@@ -64,7 +67,7 @@ help:
 	@echo "  make clean-tailwind  Remove the cached Tailwind CLI"
 	@echo ""
 	@echo "Variables: GRADLE, NPM, TAILWIND_VERSION, TAILWIND_INPUT,"
-	@echo "           TAILWIND_OUTPUT, TAILWIND_CACHE, ANDROID_IMAGE"
+	@echo "           TAILWIND_OUTPUT, TAILWIND_CACHE, ANDROID_IMAGE, CLI_BIN"
 
 ## Install the Tailwind CLI into a cache directory outside the repository.
 tailwind-deps:
@@ -113,6 +116,12 @@ dev:
 ## Build the runnable jar used by the desktop launcher.
 jar:
 	$(GRADLE) bootJar
+
+## Install the standalone Python CLI into ~/.local/bin (override with CLI_BIN).
+cli-install:
+	mkdir -p "$(CLI_BIN)"
+	install -m 755 cli/selfdrop "$(CLI_BIN)/selfdrop"
+	@echo "Installed $(CLI_BIN)/selfdrop"
 
 ## Run Selfdrop in a native WebKitGTK window.
 desktop:

@@ -12,6 +12,7 @@ public interface IFileRepository {
     List<File> findSinceByChat(String chatId, long seq);
     List<File> findLatest(int n);
     List<File> findLatestByChat(String chatId, int n);
+    List<File> search(String query, String chatId, int limit);
     long maxSeq();
     Optional<File> findById(String id);
     boolean existsById(String id);

@@ -34,6 +34,7 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.PlayCircle
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -119,6 +120,88 @@ fun Timeline(
     LaunchedEffect(newest) {
         if (listState.firstVisibleItemIndex <= 1) {
             listState.animateScrollToItem(0)
+        }
+    }
+}
+
+@Composable
+fun SearchResults(
+    state: UiState,
+    viewModel: AppViewModel,
+    onImageClick: (Item) -> Unit,
+    onDownload: (Item, Boolean) -> Unit,
+    onOpenChat: (String) -> Unit,
+    videosSuppressed: Boolean = false,
+) {
+    if (state.searchResults.isEmpty()) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.padding(32.dp),
+            ) {
+                if (state.searching) {
+                    CircularProgressIndicator()
+                } else {
+                    Icon(
+                        imageVector = Icons.Outlined.Search,
+                        contentDescription = null,
+                        modifier = Modifier.size(48.dp),
+                        tint = MaterialTheme.colorScheme.outline,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text("No matches", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Try a different word or search all chats.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    val chatNames = state.chats.associate { it.id to it.name }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        items(state.searchResults, key = { it.id }) { item ->
+            Column(Modifier.fillMaxWidth()) {
+                if (state.searchGlobal) {
+                    val chatId = item.chatId
+                    val chatName = chatId?.let { chatNames[it] } ?: chatId.orEmpty()
+                    Text(
+                        text = chatName,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { if (chatId != null) onOpenChat(chatId) }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                }
+                ItemCard(
+                    item = item,
+                    session = state.session,
+                    previewLoaded = item.id in state.loadedPreviews,
+                    isDownloading = state.downloadProgress.containsKey(item.id),
+                    downloadProgress = state.downloadProgress[item.id],
+                    downloadSaving = item.id in state.downloadSaving,
+                    onLoadPreview = { viewModel.loadPreview(item.id) },
+                    onPreviewError = { video -> viewModel.previewFailed(item.id, video) },
+                    onImageClick = { onImageClick(item) },
+                    onDownload = { onDownload(item, false) },
+                    onOpen = { onDownload(item, true) },
+                    onDelete = { viewModel.deleteItem(item) },
+                    videosSuppressed = videosSuppressed,
+                )
+            }
         }
     }
 }

@@ -70,6 +70,18 @@ public class FileService implements IFileService {
         return fileMapper.toDtos(fileRepository.findLatestByChat(chatId, n));
     }
 
+    public List<FileDto> search(String query, String chatId, Integer limit) {
+        String normalized = query == null ? "" : query.trim();
+        if (normalized.isEmpty()) {
+            return List.of();
+        }
+        if (chatId != null) {
+            requireChat(chatId);
+        }
+        int cappedLimit = limit == null ? 100 : Math.clamp(limit, 1, 100);
+        return fileMapper.toDtos(fileRepository.search(normalized, chatId, cappedLimit));
+    }
+
     public long maxSeq() {
         return fileRepository.maxSeq();
     }

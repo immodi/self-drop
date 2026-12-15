@@ -132,6 +132,27 @@ class SelfdropApi(
         }
     }
 
+    suspend fun search(
+        session: Session,
+        query: String,
+        chatId: String? = null,
+        limit: Int? = null,
+    ): List<Item> = withContext(Dispatchers.IO) {
+        val url = "${session.baseUrl}/search".toHttpUrl().newBuilder()
+            .addQueryParameter("q", query)
+            .apply {
+                if (chatId != null) addQueryParameter("chatId", chatId)
+                if (limit != null) addQueryParameter("limit", limit.toString())
+            }
+            .build()
+        val request = Request.Builder().url(url).get().build()
+        client.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) throw error(response.code, body)
+            json.decodeFromString<List<Item>>(body)
+        }
+    }
+
     suspend fun item(session: Session, id: String): Item = withContext(Dispatchers.IO) {
         val request = Request.Builder().url("${session.baseUrl}/file/$id".toHttpUrl()).get().build()
         client.newCall(request).execute().use { response ->
