@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -43,7 +44,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -76,6 +76,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -149,7 +150,7 @@ fun ChatScreen(
                 ChatDrawer(
                     state = state,
                     onSelect = { chatId ->
-                        viewModel.search("", state.searchGlobal)
+                        viewModel.search("")
                         searchOpen = false
                         viewModel.selectChat(chatId)
                         scope.launch { drawerState.close() }
@@ -193,7 +194,7 @@ fun ChatScreen(
                         IconButton(
                             onClick = {
                                 if (searchOpen) {
-                                    viewModel.search("", state.searchGlobal)
+                                    viewModel.search("")
                                     searchOpen = false
                                 } else {
                                     searchOpen = true
@@ -236,7 +237,7 @@ fun ChatScreen(
                         onImageClick = { previewItem = it },
                         onDownload = downloadWithPermission,
                         onOpenChat = { chatId ->
-                            viewModel.search("", state.searchGlobal)
+                            viewModel.search("")
                             viewModel.selectChat(chatId)
                             searchOpen = false
                         },
@@ -260,7 +261,7 @@ fun ChatScreen(
             onDismiss = { newChatOpen = false },
             onCreate = { name ->
                 newChatOpen = false
-                viewModel.search("", state.searchGlobal)
+                viewModel.search("")
                 searchOpen = false
                 viewModel.createChat(name)
             },
@@ -336,17 +337,18 @@ private fun SearchBar(state: UiState, viewModel: AppViewModel) {
     ) {
         OutlinedTextField(
             value = state.searchQuery,
-            onValueChange = { viewModel.search(it, state.searchGlobal) },
+            onValueChange = { viewModel.search(it) },
             modifier = Modifier.fillMaxWidth(),
-            placeholder = { Text("Search messages and files") },
+            placeholder = { Text("Search all chats") },
             singleLine = true,
             shape = RoundedCornerShape(24.dp),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.None),
             leadingIcon = {
                 Icon(Icons.Outlined.Search, contentDescription = null)
             },
             trailingIcon = if (state.searchQuery.isNotEmpty()) {
                 {
-                    IconButton(onClick = { viewModel.search("", state.searchGlobal) }) {
+                    IconButton(onClick = { viewModel.search("") }) {
                         Icon(Icons.Outlined.Close, contentDescription = "Clear search")
                     }
                 }
@@ -354,20 +356,6 @@ private fun SearchBar(state: UiState, viewModel: AppViewModel) {
                 null
             },
         )
-        Spacer(Modifier.height(6.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            FilterChip(
-                selected = !state.searchGlobal,
-                onClick = { viewModel.search(state.searchQuery, false) },
-                label = { Text("This chat") },
-            )
-            Spacer(Modifier.width(8.dp))
-            FilterChip(
-                selected = state.searchGlobal,
-                onClick = { viewModel.search(state.searchQuery, true) },
-                label = { Text("All chats") },
-            )
-        }
         if (state.searching) {
             LinearProgressIndicator(
                 modifier = Modifier

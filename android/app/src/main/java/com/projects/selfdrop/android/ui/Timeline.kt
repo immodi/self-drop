@@ -152,7 +152,7 @@ fun SearchResults(
                     Text("No matches", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Try a different word or search all chats.",
+                        text = "Try a different word or phrase.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -170,22 +170,20 @@ fun SearchResults(
     ) {
         items(state.searchResults, key = { it.id }) { item ->
             Column(Modifier.fillMaxWidth()) {
-                if (state.searchGlobal) {
-                    val chatId = item.chatId
-                    val chatName = chatId?.let { chatNames[it] } ?: chatId.orEmpty()
-                    Text(
-                        text = chatName,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { if (chatId != null) onOpenChat(chatId) }
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                }
+                val chatId = item.chatId
+                val chatName = chatId?.let { chatNames[it] } ?: chatId.orEmpty()
+                Text(
+                    text = chatName,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { if (chatId != null) onOpenChat(chatId) }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(4.dp))
                 ItemCard(
                     item = item,
                     session = state.session,

@@ -5,9 +5,9 @@ Selfdrop is a small, self-hosted inbox for your own devices. Drop text, links, i
 ## Highlights
 
 - Multiple chat rooms, each with its own timeline of text, links, images, and files
-- Search item text and filenames within a chat or across all chats
+- Search item text and filenames across all chats
 - Standalone dependency-free Python CLI for scripting, uploads, downloads, and browsing
-- Multi-file uploads with streaming writes and atomic renames
+- Multi-file and whole-folder uploads with streaming writes and atomic renames
 - File downloads streamed straight from disk
 - Built-in responsive web UI served by the backend
 - Native Android client in Kotlin + Jetpack Compose
@@ -27,10 +27,11 @@ Open the application in a browser and use the built-in chat UI:
 - Text and links render inline; links are clickable
 - Images use the full card width on phones and open in a full-screen viewer; videos play inline with a dedicated fullscreen button
 - Compose box with Enter to send and Shift+Enter for a newline
-- Drag and drop, paste-a-screenshot, and a multi-file picker
+- Drag and drop, paste-a-screenshot, and multi-file or whole-folder pickers
+- Folder uploads preserve nested relative paths (for example `photos/2026/a.jpg`); you can also drop a folder onto the window
 - New items appear live without a manual refresh
 - Copy, delete, and download actions on every item
-- Search the open chat or all chats, with chat links on global results
+- Search all chats, with chat links on every result
 - Connection status with automatic recovery
 - Responsive layout for desktop and phone browsers
 
@@ -179,7 +180,7 @@ curl -X POST 'http://localhost:8080/upload/file?chatId=<chat-id>' \
 
 Text uploads return `201 Created` with `Location: /file/<id>` and a body of only `{"text":"..."}`. Use `Location`, `GET /file/{id}`, or the SSE stream to get the full item. The text body is required; an empty body returns `400`. File uploads return `200 OK` with a bare array of full items, in upload order. The multipart part name must be `files`; repeat it for multiple files. Empty file parts are skipped. Missing `files` returns `400`. Both upload endpoints require `chatId`; omitting it returns `400`, and an unknown chat returns `404`.
 
-Uploads are streamed to disk, not buffered in memory. A failed multi-file upload rolls back the rows and bytes it created. There is no idempotency key, so retrying an ambiguous upload can create duplicates.
+Uploads are streamed to disk, not buffered in memory. A failed multi-file upload rolls back the rows and bytes it created. There is no idempotency key, so retrying an ambiguous upload can create duplicates. For folder uploads, clients send each file's relative path as its multipart filename (for example `photos/2026/a.jpg`); the server stores that string in `name` and does not use it as a filesystem path.
 
 ### Download
 
@@ -263,7 +264,7 @@ Jetpack Compose (minSdk 26) and covers the acceptance criteria in
   over `/messages` while the app is in the foreground. Media previews are
   click-to-load, like the web UI, so opening a chat does not fetch them all.
 - Sending text and streaming multi-file uploads with a progress bar.
-- Search within the open chat or across all chats, with chat labels on global results.
+- Search across all chats, with chat labels on every result.
 - `ACTION_SEND` / `ACTION_SEND_MULTIPLE` share targets, with WorkManager queuing
   and retry for shared uploads.
 - Resumable downloads with `Range` and a progress bar, saved directly into the
@@ -306,9 +307,9 @@ selfdrop chats                   # list chats
 selfdrop chats create Work
 selfdrop send -c Work "hello from the CLI"
 selfdrop upload -c Work ./photo.jpg ./notes.pdf
+selfdrop upload -c Work ./photos      # recursively uploads a directory
 selfdrop list -c Work            # list chat content
-selfdrop search hello --chat Work
-selfdrop search hello            # global search
+selfdrop search hello            # searches across all chats
 selfdrop get <item-id>
 selfdrop cat <text-item-id>
 selfdrop download <file-id> -o ./downloads/
@@ -316,7 +317,7 @@ selfdrop download <file-id> --resume
 selfdrop delete <item-id>
 ```
 
-The server URL comes from `--url`, `SELFDROP_URL`, the config saved by `selfdrop config set-url`, or defaults to `http://localhost:8080`. `--chat` accepts a chat id, a unique id prefix, or a chat name. Use `--json` on any command for raw JSON output, and `selfdrop help`, `selfdrop help <command>`, or `selfdrop <command> --help` for all options.
+The server URL comes from `--url`, `SELFDROP_URL`, the config saved by `selfdrop config set-url`, or defaults to `http://localhost:8080`. `--chat` accepts a chat id, a unique id prefix, or a chat name. `upload` accepts files and directories; directories are walked recursively and uploaded with relative paths as filenames. `search` is always global across all chats. Use `--json` on any command for raw JSON output, and `selfdrop help`, `selfdrop help <command>`, or `selfdrop <command> --help` for all options.
 
 ## Storage and persistence
 

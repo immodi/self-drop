@@ -223,21 +223,27 @@ class Api:
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise CliError(f"Server returned invalid JSON: {exc}") from exc
 
-    def upload_files(self, chat_id: str, paths: Iterable[str], timeout: float | None = 300) -> Any:
-        files = [Path(path) for path in paths]
-        if not files:
-            raise CliError("No files to upload.")
-        for file in files:
+    def upload_files(
+        self,
+        chat_id: str,
+        entries: Iterable[tuple[Path, str]],
+        timeout: float | None = 300,
+    ) -> Any:
+        files: list[tuple[Path, str]] = []
+        for path, name in entries:
+            file = Path(path)
             if not file.is_file():
                 raise CliError(f"Not a file: {file}")
+            files.append((file, name))
+        if not files:
+            raise CliError("No files to upload.")
 
         boundary = "----selfdrop-" + secrets.token_hex(16)
         part_headers: list[bytes] = []
         total = 0
-        for file in files:
+        for file, filename in files:
             size = file.stat().st_size
             mime = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
-            filename = file.name
             ascii_name = "".join(
                 ch if 32 <= ord(ch) < 127 and ch not in '"\\' else "_"
                 for ch in filename
@@ -270,7 +276,7 @@ class Api:
                 connection.putheader(key, value)
             connection.endheaders()
 
-            for file, header in zip(files, part_headers):
+            for (file, _name), header in zip(files, part_headers):
                 connection.send(header)
                 remaining = file.stat().st_size
                 with file.open("rb") as handle:
@@ -686,10 +692,30 @@ def cmd_send(args: argparse.Namespace, api: Api) -> Any:
     return None
 
 
+def expand_upload_paths(raw_paths: Iterable[str]) -> list[tuple[Path, str]]:
+    entries: list[tuple[Path, str]] = []
+    for raw in raw_paths:
+        path = Path(raw).expanduser()
+        if path.is_dir():
+            resolved = path.resolve()
+            files = sorted(item for item in resolved.rglob("*") if item.is_file())
+            if not files:
+                raise CliError(f"No files found in directory: {raw}")
+            for item in files:
+                relative = item.relative_to(resolved.parent).as_posix()
+                entries.append((item, relative))
+        elif path.is_file():
+            entries.append((path, path.name))
+        else:
+            raise CliError(f"No such file or directory: {raw}")
+    return entries
+
+
 def cmd_upload(args: argparse.Namespace, api: Api) -> Any:
     chat = resolve_chat(api, args.chat)
     assert chat is not None
-    created = api.upload_files(str(chat.get("id")), args.files)
+    entries = expand_upload_paths(args.files)
+    created = api.upload_files(str(chat.get("id")), entries)
     items = created if isinstance(created, list) else []
     if args.json:
         return items
@@ -713,12 +739,7 @@ def cmd_search(args: argparse.Namespace, api: Api) -> Any:
     query = " ".join(args.query).strip()
     if not query:
         raise CliError("Search query must not be blank.")
-    if args.chat and args.global_search:
-        raise CliError("Use either --chat <chat> or --global, not both.")
-    chat = resolve_chat(api, args.chat) if args.chat else None
     params: dict[str, Any] = {"q": query}
-    if chat is not None:
-        params["chatId"] = chat.get("id")
     if args.limit is not None:
         params["limit"] = args.limit
 
@@ -727,12 +748,10 @@ def cmd_search(args: argparse.Namespace, api: Api) -> Any:
     if args.json:
         return items
 
-    chat_names = None
-    if chat is None:
-        chat_names = {
-            str(entry.get("id")): str(entry.get("name"))
-            for entry in fetch_chats(api)
-        }
+    chat_names = {
+        str(entry.get("id")): str(entry.get("name"))
+        for entry in fetch_chats(api)
+    }
     print_items(items, chat_names)
     return None
 
@@ -881,9 +900,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("text", nargs="+", help="Text to send, or - for stdin")
     p_send.set_defaults(func=cmd_send)
 
-    p_upload = subparsers.add_parser("upload", parents=[common], help="Upload one or more files")
+    p_upload = subparsers.add_parser("upload", parents=[common], help="Upload files or entire directories")
     p_upload.add_argument("-c", "--chat", help="Chat id or name (defaults when there is one chat)")
-    p_upload.add_argument("files", nargs="+", help="Files to upload")
+    p_upload.add_argument("files", nargs="+", help="Files or directories to upload recursively")
     p_upload.set_defaults(func=cmd_upload)
 
     p_download = subparsers.add_parser(
@@ -895,11 +914,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_download.add_argument("--resume", action="store_true", help="Resume a partial .part download")
     p_download.set_defaults(func=cmd_download)
 
-    p_search = subparsers.add_parser("search", parents=[common], help="Search item text and filenames")
+    p_search = subparsers.add_parser("search", parents=[common], help="Search item text and filenames across all chats")
     p_search.add_argument("query", nargs="+", help="Text to search for")
-    p_search.add_argument("-c", "--chat", help="Only search this chat (id or name)")
-    p_search.add_argument("-g", "--global", dest="global_search", action="store_true",
-                          help="Search all chats (the default)")
     p_search.add_argument("-n", "--limit", type=int, help="Maximum results (1-100)")
     p_search.set_defaults(func=cmd_search)
 

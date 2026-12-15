@@ -1,6 +1,6 @@
 # Selfdrop API and Android Client Specification
 
-*Status: implemented backend, rev 5, 2026-12-15.*
+*Status: implemented backend, rev 6, 2026-12-15.*
 
 This document is the source of truth for a client that talks to a Selfdrop
 server. It describes the HTTP API, the SSE stream, discovery, pairing, and the
@@ -418,6 +418,8 @@ Multipart parts:
 - Part name must be exactly `files`.
 - Repeat the `files` part for multiple files.
 - Each part's filename and content type become the item's `name` and `mime`.
+  Folder uploads may send a relative path such as `photos/2026/a.jpg` as the
+  filename; it is stored verbatim in `name` and is never used as a disk path.
 - The part's byte length becomes the item's `size`.
 
 Example with curl:
@@ -673,7 +675,7 @@ an HTML explanation for remote clients. Android does not need this page.
 |---|---|---|
 | `GET` | `/` | Chat page (`?chat=<id>` selects a chat) |
 | `GET` | `/ui/timeline` | Timeline HTML fragment (`chatId` required) |
-| `GET` | `/ui/search` | Search results HTML fragment (`q`, `chatId`, `scope=chat\|global`) |
+| `GET` | `/ui/search` | Search results HTML fragment across all chats (`q`) |
 | `POST` | `/ui/text` | Form-encoded text create for htmx (`chatId` required) |
 | `POST` | `/ui/chat` | Create a chat from a form `name` field |
 | `POST` | `/ui/chat/{id}/rename` | Rename a chat from a form `name` field, then redirect to it |
@@ -694,10 +696,11 @@ state is remembered in `localStorage`. Each sidebar row selects the chat,
 edits its name inline through `POST /ui/chat/{id}/rename`, or deletes it.
 `POST /ui/chat` is used by the "New chat" button with the name `New chat`.
 
-The search bar above the timeline queries `GET /ui/search` as you type. Its
-scope selector searches either the open chat or all chats; global results show
-the owning chat as a link back to that chat. Search results refresh from the
-SSE stream and include the same item actions as the timeline.
+The search bar above the timeline queries `GET /ui/search` as you type and
+always searches across all chats. Every result shows the owning chat as a link
+back to that chat. Pressing Enter in the search box does nothing; results update
+from typing. Search results refresh from the SSE stream and include the same
+item actions as the timeline.
 
 The last opened chat is remembered in the `selfdrop_chat` cookie (one year,
 `Path=/`, `HttpOnly`, `SameSite=Lax`). `GET /` without `?chat=` reopens that
@@ -963,9 +966,8 @@ Rules:
 - Open `/messages?since=<highest seq>` while the app is in the foreground.
 - Handle `item-added`, `item-updated`, and `item-deleted` by id. Filter events
   by the top-level `chatId` (it is present for deletes too) for the open chat.
-- Search with `GET /search?q=...` across all chats, or add `chatId=<id>` for
-  the open chat. Show chat labels on global results; refresh active searches
-  when items change.
+- Search with `GET /search?q=...` across all chats. Show chat labels on every
+  result; refresh active searches when items change.
 - Treat `heartbeat` as a liveness signal and update the connection status.
 - Reconnect with exponential backoff. On every reconnect or foreground resume,
   reload `GET /file` to reconcile deletes and updates that happened while
@@ -1153,8 +1155,8 @@ namespace. See `worker/README.md` for deployment. The backend needs
 - The timeline loads with `GET /file`, renders text/images/files, updates live
   over `/messages` while in the foreground, and only fetches media previews
   after the user asks for them.
-- Search works within the open chat and across all chats, and results can be
-  acted on like timeline items.
+- Search works across all chats, and results can be acted on like timeline
+  items.
 - Deleting an item removes it locally and on other clients.
 - Downloading a file works, shows progress, can resume after interruption, and
   lands directly in the phone's public `Downloads` folder.

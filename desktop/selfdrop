@@ -831,7 +831,9 @@ def run(port: int, keep_running_cli: bool, quit_after: float = 0) -> None:
                 )
                 folder = pathlib.Path(folder) if folder else pathlib.Path.home() / "Downloads"
                 folder.mkdir(parents=True, exist_ok=True)
-                name = download.get_suggested_filename() or "selfdrop-download"
+                name = _safe_filename(
+                    download.get_suggested_filename() or "selfdrop-download"
+                )
                 target = _unique_path(folder / name)
                 download.set_destination(target.as_uri())
                 log(f"downloading to {target}")
@@ -901,6 +903,16 @@ def run(port: int, keep_running_cli: bool, quit_after: float = 0) -> None:
     app.connect("activate", on_activate)
     app.set_accels_for_action("win.quit", ["<Control>q"])
     app.run([sys.argv[0]])
+
+
+def _safe_filename(name: str) -> str:
+    """Keep downloads inside the Downloads folder even for relative paths."""
+    base = name.replace("\\", "/").rsplit("/", 1)[-1]
+    cleaned = "".join(
+        "_" if ord(ch) < 32 or ch in '<>:"/\\|?*' else ch
+        for ch in base
+    ).strip(" .")
+    return cleaned[:180] or "selfdrop-download"
 
 
 def _unique_path(path: pathlib.Path) -> pathlib.Path:

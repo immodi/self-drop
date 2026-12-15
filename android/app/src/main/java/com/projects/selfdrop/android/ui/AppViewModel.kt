@@ -68,7 +68,6 @@ data class UiState(
     val pendingShare: SharePayload? = null,
     val workerUrl: String = SettingsStore.DEFAULT_WORKER_URL,
     val searchQuery: String = "",
-    val searchGlobal: Boolean = false,
     val searchResults: List<Item> = emptyList(),
     val searching: Boolean = false,
 )
@@ -489,10 +488,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---- Search ----------------------------------------------------------
 
-    fun search(query: String, global: Boolean) {
+    fun search(query: String) {
         val session = _state.value.session
         searchJob?.cancel()
-        _state.update { it.copy(searchQuery = query, searchGlobal = global) }
+        _state.update { it.copy(searchQuery = query) }
 
         val trimmed = query.trim()
         if (trimmed.isEmpty() || session == null) {
@@ -500,17 +499,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val chatId = if (global) null else _state.value.selectedChatId
         searchJob = viewModelScope.launch {
             delay(250)
             if (_state.value.session != session) return@launch
             _state.update { it.copy(searching = true) }
             try {
-                val results = api.search(session, trimmed, chatId, limit = 100)
+                val results = api.search(session, trimmed, limit = 100)
                 if (_state.value.session != session ||
-                    _state.value.selectedChatId != chatId && !global ||
-                    _state.value.searchQuery.trim() != trimmed ||
-                    _state.value.searchGlobal != global
+                    _state.value.searchQuery.trim() != trimmed
                 ) {
                     return@launch
                 }
@@ -528,7 +524,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun refreshSearchIfActive() {
         val query = _state.value.searchQuery
         if (query.isBlank()) return
-        search(query, _state.value.searchGlobal)
+        search(query)
     }
 
     fun createChat(name: String) {

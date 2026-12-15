@@ -7,6 +7,7 @@
     const textarea = document.getElementById("text");
     const fileForm = document.getElementById("file-form");
     const fileInput = document.getElementById("file-input");
+    const folderInput = document.getElementById("folder-input");
     const uploadMeter = document.getElementById("upload-meter");
     const uploadLabel = document.getElementById("upload-label");
     const uploadPercent = document.getElementById("upload-percent");
@@ -34,8 +35,8 @@
     const settingsSave = document.getElementById("settings-save");
     const settingsCurrent = document.getElementById("settings-current");
     const settingsCopy = document.getElementById("settings-copy");
+    const searchForm = document.getElementById("search-form");
     const searchInput = document.getElementById("search-input");
-    const searchScope = document.getElementById("search-scope");
     const searchResults = document.getElementById("search-results");
     const mainContent = document.getElementById("main-content");
 
@@ -86,13 +87,7 @@
             return;
         }
 
-        const scope = searchScope?.value === "global" ? "global" : "chat";
-        const params = new URLSearchParams({ q: query, scope });
-        if (scope === "chat") {
-            const chatId = document.querySelector("#text-form input[name='chatId']")?.value;
-            if (!chatId) return;
-            params.set("chatId", chatId);
-        }
+        const params = new URLSearchParams({ q: query });
 
         searchAbort?.abort();
         const controller = new AbortController();
@@ -130,8 +125,11 @@
     };
 
     searchInput?.addEventListener("input", scheduleSearch);
-    searchScope?.addEventListener("change", scheduleSearch);
     searchInput?.addEventListener("search", scheduleSearch);
+    searchInput?.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") event.preventDefault();
+    });
+    searchForm?.addEventListener("submit", (event) => event.preventDefault());
 
     // ------------------------------------------------------------------- toast
 
@@ -512,8 +510,124 @@
         }, successful ? 900 : 1600);
     };
 
+    const uploadEntries = (entries) => {
+        if (!fileForm || !uploadMeter || !entries || entries.length === 0) return;
+        const chatId = fileForm.querySelector("input[name='chatId']")?.value;
+        if (!chatId) return;
+
+        const totalBytes = entries.reduce((sum, entry) => sum + entry.file.size, 0);
+        const label = entries.length === 1
+            ? entries[0].name + " · " + formatBytes(totalBytes)
+            : entries.length + " files · " + formatBytes(totalBytes);
+
+        const data = new FormData();
+        entries.forEach((entry) => data.append("files", entry.file, entry.name || entry.file.name));
+
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", "/upload/file?chatId=" + encodeURIComponent(chatId));
+
+        window.clearTimeout(uploadHideTimer);
+        uploadProgress = 0;
+        if (uploadLabel) uploadLabel.textContent = label;
+        if (uploadBar) {
+            uploadBar.className = "h-full w-0 rounded-full bg-indigo-600 transition-[width] duration-150 ease-out dark:bg-indigo-500";
+        }
+        uploadMeter.classList.remove("hidden");
+        setUploadProgress(0);
+
+        xhr.upload.addEventListener("progress", (event) => {
+            if (!event.lengthComputable || event.total <= 0) return;
+            setUploadProgress((event.loaded / event.total) * 100);
+        });
+        xhr.addEventListener("load", () => {
+            if (xhr.status >= 200 && xhr.status < 300) {
+                finishUploadMeter(true);
+                scheduleRefresh();
+                showToast(entries.length === 1 ? "File added" : entries.length + " files added");
+                return;
+            }
+            finishUploadMeter(false);
+            let message = "Request failed";
+            try {
+                const problem = JSON.parse(xhr.responseText);
+                if (problem.detail) message = problem.detail;
+            } catch {
+                // Not a ProblemDetail response; keep the generic message.
+            }
+            showToast(message, true);
+        });
+        xhr.addEventListener("error", () => {
+            finishUploadMeter(false);
+            showToast("Network error", true);
+        });
+        xhr.send(data);
+    };
+
+    const readDirectoryEntries = (reader) => new Promise((resolve, reject) => {
+        const collected = [];
+        const readBatch = () => {
+            reader.readEntries((batch) => {
+                if (batch.length === 0) {
+                    resolve(collected);
+                    return;
+                }
+                collected.push(...batch);
+                readBatch();
+            }, reject);
+        };
+        readBatch();
+    });
+
+    const readEntryTree = (entry, parent) => new Promise((resolve) => {
+        if (entry.isFile) {
+            entry.file((file) => {
+                const name = parent ? parent + "/" + entry.name : entry.name;
+                resolve([{ file, name }]);
+            }, () => resolve([]));
+            return;
+        }
+        if (entry.isDirectory) {
+            const dirPath = parent ? parent + "/" + entry.name : entry.name;
+            readDirectoryEntries(entry.createReader())
+                .then(async (children) => {
+                    const result = [];
+                    for (const child of children) {
+                        result.push(...await readEntryTree(child, dirPath));
+                    }
+                    resolve(result);
+                })
+                .catch(() => resolve([]));
+            return;
+        }
+        resolve([]);
+    });
+
+    const readDroppedEntries = async (dataTransfer) => {
+        // webkitGetAsEntry() must be called while the drop event is still active.
+        const roots = Array.from(dataTransfer?.items || [])
+            .map((item) => (typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null))
+            .filter(Boolean);
+        if (roots.length === 0) {
+            return Array.from(dataTransfer?.files || []).map((file) => ({ file, name: file.name }));
+        }
+        const entries = [];
+        for (const root of roots) {
+            entries.push(...await readEntryTree(root, ""));
+        }
+        return entries;
+    };
+
     fileInput?.addEventListener("change", () => {
         if (fileInput.files && fileInput.files.length > 0) fileForm.requestSubmit();
+    });
+
+    folderInput?.addEventListener("change", () => {
+        const entries = Array.from(folderInput.files || []).map((file) => ({
+            file,
+            name: file.webkitRelativePath || file.name,
+        }));
+        folderInput.value = "";
+        if (entries.length > 0) uploadEntries(entries);
     });
 
     // ------------------------------------------------------------- drag & drop
@@ -556,8 +670,13 @@
         if (!hasFiles(event)) return;
         event.preventDefault();
         hideDrop();
-        const files = event.dataTransfer?.files;
-        if (files && files.length > 0) uploadFiles(files);
+        const dataTransfer = event.dataTransfer;
+        if (!dataTransfer) return;
+        readDroppedEntries(dataTransfer)
+            .then((entries) => {
+                if (entries.length > 0) uploadEntries(entries);
+            })
+            .catch(() => showToast("Could not read the dropped folder", true));
     });
 
     window.addEventListener("blur", hideDrop);

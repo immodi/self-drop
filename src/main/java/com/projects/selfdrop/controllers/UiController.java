@@ -97,26 +97,21 @@ class UiController {
     @GetMapping("/ui/search")
     public String search(
             @RequestParam(required = false) String q,
-            @RequestParam(required = false) String chatId,
-            @RequestParam(defaultValue = "chat") String scope,
             Model model) {
         String query = q == null ? "" : q.trim();
-        boolean global = "global".equals(scope) || chatId == null;
         List<FileDto> results = query.isEmpty()
                 ? List.of()
-                : fileService.search(query, global ? null : chatId, 100);
+                : fileService.search(query, null, 100);
 
         Map<String, String> chatNames = new LinkedHashMap<>();
-        if (global) {
-            for (ChatDto chat : chatService.getAll()) {
-                chatNames.put(chat.id(), chat.name());
-            }
+        for (ChatDto chat : chatService.getAll()) {
+            chatNames.put(chat.id(), chat.name());
         }
 
         model.addAttribute("query", query);
-        model.addAttribute("global", global);
+        model.addAttribute("global", true);
         model.addAttribute("items", results.stream()
-                .map(item -> UiItem.from(item, global ? chatNames.get(item.chatId()) : null))
+                .map(item -> UiItem.from(item, chatNames.get(item.chatId())))
                 .toList());
         return "fragments/search :: results";
     }
