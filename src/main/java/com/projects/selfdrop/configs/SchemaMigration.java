@@ -1,5 +1,6 @@
 package com.projects.selfdrop.configs;
 
+import com.projects.selfdrop.utils.FileNames;
 import com.projects.selfdrop.utils.IdGenerator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -9,6 +10,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
 import java.time.Instant;
+import java.util.List;
+import java.util.Map;
 
 /**
  * Brings databases created before chats existed up to the current schema.
@@ -51,6 +54,27 @@ public class SchemaMigration implements ApplicationRunner {
 
         jdbcTemplate.execute(
                 "CREATE INDEX IF NOT EXISTS idx_files_chat ON files(chat_id, seq)");
+
+        stripDirectoryNames();
+    }
+
+    private void stripDirectoryNames() {
+        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT id, name FROM files WHERE name IS NOT NULL "
+                        + "AND (instr(name, '/') > 0 OR instr(name, char(92)) > 0)");
+        int changed = 0;
+        for (Map<String, Object> row : rows) {
+            String existing = (String) row.get("name");
+            String stripped = FileNames.baseName(existing);
+            if (stripped != null && !stripped.equals(existing)) {
+                jdbcTemplate.update(
+                        "UPDATE files SET name = ? WHERE id = ?", stripped, row.get("id"));
+                changed++;
+            }
+        }
+        if (changed > 0) {
+            log.info("Stripped directory names from {} file name(s)", changed);
+        }
     }
 
     private boolean hasColumn(String table, String column) {

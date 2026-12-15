@@ -711,12 +711,38 @@ def expand_upload_paths(raw_paths: Iterable[str]) -> list[tuple[Path, str]]:
     return entries
 
 
+UPLOAD_BATCH_MAX_BYTES = 1024 * 1024 * 1024
+
+
+def batch_upload_entries(
+    entries: Iterable[tuple[Path, str]],
+    max_bytes: int = UPLOAD_BATCH_MAX_BYTES,
+) -> list[list[tuple[Path, str]]]:
+    batches: list[list[tuple[Path, str]]] = []
+    current: list[tuple[Path, str]] = []
+    current_bytes = 0
+    for path, name in entries:
+        size = Path(path).stat().st_size
+        if current and current_bytes + size > max_bytes:
+            batches.append(current)
+            current = []
+            current_bytes = 0
+        current.append((path, name))
+        current_bytes += size
+    if current:
+        batches.append(current)
+    return batches
+
+
 def cmd_upload(args: argparse.Namespace, api: Api) -> Any:
     chat = resolve_chat(api, args.chat)
     assert chat is not None
     entries = expand_upload_paths(args.files)
-    created = api.upload_files(str(chat.get("id")), entries)
-    items = created if isinstance(created, list) else []
+    items: list[dict[str, Any]] = []
+    for batch in batch_upload_entries(entries):
+        created = api.upload_files(str(chat.get("id")), batch)
+        if isinstance(created, list):
+            items.extend(created)
     if args.json:
         return items
     if not items:

@@ -8,6 +8,7 @@
     const fileForm = document.getElementById("file-form");
     const fileInput = document.getElementById("file-input");
     const folderInput = document.getElementById("folder-input");
+    const folderLabel = document.querySelector('label[for="folder-input"]');
     const uploadMeter = document.getElementById("upload-meter");
     const uploadLabel = document.getElementById("upload-label");
     const uploadPercent = document.getElementById("upload-percent");
@@ -510,21 +511,64 @@
         }, successful ? 900 : 1600);
     };
 
-    const uploadEntries = (entries) => {
+    const UPLOAD_BATCH_BYTES = 1024 * 1024 * 1024;
+
+    const batchUploadEntries = (entries) => {
+        const batches = [];
+        let current = [];
+        let currentBytes = 0;
+        entries.forEach((entry) => {
+            const size = entry.file.size;
+            if (current.length > 0 && currentBytes + size > UPLOAD_BATCH_BYTES) {
+                batches.push(current);
+                current = [];
+                currentBytes = 0;
+            }
+            current.push(entry);
+            currentBytes += size;
+        });
+        if (current.length > 0) batches.push(current);
+        return batches;
+    };
+
+    const sendUploadBatch = (chatId, batch, onProgress) => new Promise((resolve, reject) => {
+        const data = new FormData();
+        batch.forEach((entry) => data.append("files", entry.file, entry.name || entry.file.name));
+
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", "/upload/file?chatId=" + encodeURIComponent(chatId));
+        xhr.upload.addEventListener("progress", (event) => {
+            if (!event.lengthComputable || event.total <= 0) return;
+            onProgress(event.loaded / event.total);
+        });
+        xhr.addEventListener("load", () => {
+            if (xhr.status >= 200 && xhr.status < 300) {
+                resolve();
+                return;
+            }
+            let message = "Request failed";
+            try {
+                const problem = JSON.parse(xhr.responseText);
+                if (problem.detail) message = problem.detail;
+            } catch {
+                // Not a ProblemDetail response; keep the generic message.
+            }
+            reject(new Error(message));
+        });
+        xhr.addEventListener("error", () => reject(new Error("Network error")));
+        xhr.send(data);
+    });
+
+    const uploadEntries = async (entries) => {
         if (!fileForm || !uploadMeter || !entries || entries.length === 0) return;
         const chatId = fileForm.querySelector("input[name='chatId']")?.value;
         if (!chatId) return;
 
         const totalBytes = entries.reduce((sum, entry) => sum + entry.file.size, 0);
+        const batches = batchUploadEntries(entries);
         const label = entries.length === 1
             ? entries[0].name + " · " + formatBytes(totalBytes)
             : entries.length + " files · " + formatBytes(totalBytes);
-
-        const data = new FormData();
-        entries.forEach((entry) => data.append("files", entry.file, entry.name || entry.file.name));
-
-        const xhr = new XMLHttpRequest();
-        xhr.open("POST", "/upload/file?chatId=" + encodeURIComponent(chatId));
 
         window.clearTimeout(uploadHideTimer);
         uploadProgress = 0;
@@ -535,32 +579,31 @@
         uploadMeter.classList.remove("hidden");
         setUploadProgress(0);
 
-        xhr.upload.addEventListener("progress", (event) => {
-            if (!event.lengthComputable || event.total <= 0) return;
-            setUploadProgress((event.loaded / event.total) * 100);
-        });
-        xhr.addEventListener("load", () => {
-            if (xhr.status >= 200 && xhr.status < 300) {
-                finishUploadMeter(true);
-                scheduleRefresh();
-                showToast(entries.length === 1 ? "File added" : entries.length + " files added");
+        let completedBytes = 0;
+        for (let index = 0; index < batches.length; index++) {
+            const batch = batches[index];
+            const batchBytes = batch.reduce((sum, entry) => sum + entry.file.size, 0);
+            if (batches.length > 1 && uploadLabel) {
+                uploadLabel.textContent = entries.length === 1
+                    ? `${label} (batch ${index + 1}/${batches.length})`
+                    : `Uploading ${entries.length} files (batch ${index + 1}/${batches.length})…`;
+            }
+            try {
+                await sendUploadBatch(chatId, batch, (fraction) => {
+                    const loaded = completedBytes + batchBytes * Math.max(0, Math.min(1, fraction));
+                    setUploadProgress((loaded / Math.max(1, totalBytes)) * 100);
+                });
+            } catch (error) {
+                finishUploadMeter(false);
+                showToast(error?.message || "Network error", true);
                 return;
             }
-            finishUploadMeter(false);
-            let message = "Request failed";
-            try {
-                const problem = JSON.parse(xhr.responseText);
-                if (problem.detail) message = problem.detail;
-            } catch {
-                // Not a ProblemDetail response; keep the generic message.
-            }
-            showToast(message, true);
-        });
-        xhr.addEventListener("error", () => {
-            finishUploadMeter(false);
-            showToast("Network error", true);
-        });
-        xhr.send(data);
+            completedBytes += batchBytes;
+            setUploadProgress((completedBytes / Math.max(1, totalBytes)) * 100);
+        }
+        finishUploadMeter(true);
+        scheduleRefresh();
+        showToast(entries.length === 1 ? "File added" : entries.length + " files added");
     };
 
     const readDirectoryEntries = (reader) => new Promise((resolve, reject) => {
@@ -628,6 +671,82 @@
         }));
         folderInput.value = "";
         if (entries.length > 0) uploadEntries(entries);
+    });
+
+    // WebKitGTK has no directory option in its file chooser, so the desktop
+    // shell provides a native multi-folder picker and streams the files itself.
+    const desktopFolderBridge = () => {
+        const handler = window.webkit?.messageHandlers?.selfdrop;
+        return handler && typeof handler.postMessage === "function" ? handler : null;
+    };
+
+    const beginExternalUploadMeter = (label) => {
+        if (!uploadMeter) return;
+        window.clearTimeout(uploadHideTimer);
+        uploadProgress = 0;
+        if (uploadLabel) uploadLabel.textContent = label || "Uploading…";
+        if (uploadBar) {
+            uploadBar.className = "h-full w-0 rounded-full bg-indigo-600 transition-[width] duration-150 ease-out dark:bg-indigo-500";
+        }
+        uploadMeter.classList.remove("hidden");
+        setUploadProgress(0);
+    };
+
+    const requestDesktopFolderUpload = () => {
+        const bridge = desktopFolderBridge();
+        if (!bridge) return false;
+        const chatId = fileForm?.querySelector("input[name='chatId']")?.value;
+        if (!chatId) return false;
+        beginExternalUploadMeter("Choose folders to upload…");
+        try {
+            bridge.postMessage(JSON.stringify({ action: "upload-folder", chatId }));
+        } catch {
+            finishUploadMeter(false);
+            showToast("Could not open the folder picker", true);
+            return false;
+        }
+        return true;
+    };
+
+    folderLabel?.addEventListener("click", (event) => {
+        if (!desktopFolderBridge()) return;
+        event.preventDefault();
+        requestDesktopFolderUpload();
+    });
+
+    folderInput?.addEventListener("click", (event) => {
+        if (!desktopFolderBridge()) return;
+        event.preventDefault();
+        requestDesktopFolderUpload();
+    });
+
+    window.addEventListener("selfdrop-folder-upload", (event) => {
+        const detail = event.detail || {};
+        if (detail.status === "start") {
+            beginExternalUploadMeter(detail.label);
+            return;
+        }
+        if (detail.status === "progress") {
+            if (detail.label && uploadLabel) uploadLabel.textContent = detail.label;
+            if (Number.isFinite(detail.total) && detail.total > 0) {
+                setUploadProgress((detail.loaded / detail.total) * 100);
+            }
+            return;
+        }
+        if (detail.status === "finished") {
+            finishUploadMeter(true);
+            scheduleRefresh();
+            showToast(detail.message || "Folder uploaded");
+            return;
+        }
+        if (detail.status === "error") {
+            finishUploadMeter(false);
+            showToast(detail.message || "Folder upload failed", true);
+            return;
+        }
+        if (detail.status === "cancelled") {
+            uploadMeter?.classList.add("hidden");
+        }
     });
 
     // ------------------------------------------------------------- drag & drop

@@ -419,7 +419,8 @@ Multipart parts:
 - Repeat the `files` part for multiple files.
 - Each part's filename and content type become the item's `name` and `mime`.
   Folder uploads may send a relative path such as `photos/2026/a.jpg` as the
-  filename; it is stored verbatim in `name` and is never used as a disk path.
+  filename; directory components are stripped and only the base name (`a.jpg`)
+  is stored in `name`. The filename is never used as a disk path.
 - The part's byte length becomes the item's `size`.
 
 Example with curl:
@@ -442,7 +443,7 @@ Behavior:
   were already created, the rollback emits `item-deleted` events for them, so
   SSE clients may briefly see adds followed by deletes; treat the response as
   authoritative.
-- Per-file limit: 2 GB. Whole-request limit: 10 GB. Exceeding either returns
+- Per-file limit: 10 GB. Whole-request limit: 20 GB. Exceeding either returns
   `413`.
 - The server does not enforce a total-storage quota.
 - There is no idempotency key. Retrying an upload after an ambiguous failure
@@ -990,7 +991,7 @@ Rules:
 - The server returns full items for file uploads, so the app can insert them
   immediately. For text uploads, use the `Location` header or the SSE event to
   obtain the full item.
-- Respect the server's 2 GB per-file and 10 GB per-request limits; show a clear
+- Respect the server's 10 GB per-file and 20 GB per-request limits; show a clear
   error for `413`.
 
 ### 10.5 Download, preview, and open
@@ -1081,14 +1082,16 @@ Defaults are in `src/main/resources/application.properties`:
 | `server.address` | `0.0.0.0` | Bind address |
 | `server.port` | `8080` | HTTP port |
 | `spring.mvc.async.request-timeout` | `-1` | No timeout for streamed responses |
-| `spring.datasource.url` | `jdbc:sqlite:./data/app.db` | SQLite database |
+| `spring.datasource.url` | `jdbc:sqlite:./data/app.db?journal_mode=WAL&busy_timeout=10000` | SQLite database |
 | `storage.root` | `./data/files` | Stored file bytes |
 | `storage.sweep.grace-seconds` | `1800` | Orphan/temp-file grace period |
 | `storage.sweep.interval-seconds` | `1800` | Orphan/temp sweep interval |
 | `server-id-path` | `./data/server-id` | Persistent server id |
 | `address.refresh-millis` | `30000` | LAN re-detection interval |
-| `spring.servlet.multipart.max-file-size` | `2GB` | Per-file upload limit |
-| `spring.servlet.multipart.max-request-size` | `10GB` | Whole multipart request limit |
+| `spring.servlet.multipart.max-file-size` | `10GB` | Per-file upload limit |
+| `spring.servlet.multipart.max-request-size` | `20GB` | Whole multipart request limit |
+| `server.tomcat.max-part-count` | `10000` | Maximum multipart parts (files) per request |
+| `server.tomcat.max-part-header-size` | `16KB` | Maximum multipart part header size |
 | `spring.servlet.multipart.file-size-threshold` | `0` | Stream uploads to disk |
 | `spring.servlet.multipart.location` | `/var/tmp/selfdrop-uploads` | Multipart temp directory |
 | `worker.url` | empty (`WORKER_URL`) | Rendezvous Worker endpoint; empty disables publishing |

@@ -128,6 +128,23 @@ public class UploadControllerTest {
     }
 
     @Test
+    void uploadFile_stripsDirectoryNamesFromRelativePaths() throws Exception {
+        echoCreatedFile();
+
+        MockMultipartFile file = new MockMultipartFile(
+                "files", "Software Engineering/sub/book.epub", "application/epub+zip",
+                "book".getBytes(StandardCharsets.UTF_8));
+
+        mockMvc.perform(multipart("/upload/file").file(file).param("chatId", CHAT_ID))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].name").value("book.epub"));
+
+        ArgumentCaptor<CreateFileRequest> requestCaptor = ArgumentCaptor.forClass(CreateFileRequest.class);
+        verify(fileService).create(requestCaptor.capture());
+        assertThat(requestCaptor.getValue().name()).isEqualTo("book.epub");
+    }
+
+    @Test
     void uploadFile_handlesMultipleFiles() throws Exception {
         echoCreatedFile();
 

@@ -28,7 +28,7 @@ Open the application in a browser and use the built-in chat UI:
 - Images use the full card width on phones and open in a full-screen viewer; videos play inline with a dedicated fullscreen button
 - Compose box with Enter to send and Shift+Enter for a newline
 - Drag and drop, paste-a-screenshot, and multi-file or whole-folder pickers
-- Folder uploads preserve nested relative paths (for example `photos/2026/a.jpg`); you can also drop a folder onto the window
+- Folder uploads are traversed recursively, sent in bounded batches, and stored using just each file's name (directory components are stripped); you can also drop a folder onto the window
 - New items appear live without a manual refresh
 - Copy, delete, and download actions on every item
 - Search all chats, with chat links on every result
@@ -180,7 +180,7 @@ curl -X POST 'http://localhost:8080/upload/file?chatId=<chat-id>' \
 
 Text uploads return `201 Created` with `Location: /file/<id>` and a body of only `{"text":"..."}`. Use `Location`, `GET /file/{id}`, or the SSE stream to get the full item. The text body is required; an empty body returns `400`. File uploads return `200 OK` with a bare array of full items, in upload order. The multipart part name must be `files`; repeat it for multiple files. Empty file parts are skipped. Missing `files` returns `400`. Both upload endpoints require `chatId`; omitting it returns `400`, and an unknown chat returns `404`.
 
-Uploads are streamed to disk, not buffered in memory. A failed multi-file upload rolls back the rows and bytes it created. There is no idempotency key, so retrying an ambiguous upload can create duplicates. For folder uploads, clients send each file's relative path as its multipart filename (for example `photos/2026/a.jpg`); the server stores that string in `name` and does not use it as a filesystem path.
+Uploads are streamed to disk, not buffered in memory. A failed multi-file upload rolls back the rows and bytes it created. There is no idempotency key, so retrying an ambiguous upload can create duplicates. For folder uploads, clients may send a relative path as the multipart filename (for example `photos/2026/a.jpg`); the server strips directory components and stores only the base name (`a.jpg`) in `name`.
 
 ### Download
 
@@ -317,7 +317,7 @@ selfdrop download <file-id> --resume
 selfdrop delete <item-id>
 ```
 
-The server URL comes from `--url`, `SELFDROP_URL`, the config saved by `selfdrop config set-url`, or defaults to `http://localhost:8080`. `--chat` accepts a chat id, a unique id prefix, or a chat name. `upload` accepts files and directories; directories are walked recursively and uploaded with relative paths as filenames. `search` is always global across all chats. Use `--json` on any command for raw JSON output, and `selfdrop help`, `selfdrop help <command>`, or `selfdrop <command> --help` for all options.
+The server URL comes from `--url`, `SELFDROP_URL`, the config saved by `selfdrop config set-url`, or defaults to `http://localhost:8080`. `--chat` accepts a chat id, a unique id prefix, or a chat name. `upload` accepts files and directories; directories are walked recursively and file names are stored without directory prefixes. `search` is always global across all chats. Use `--json` on any command for raw JSON output, and `selfdrop help`, `selfdrop help <command>`, or `selfdrop <command> --help` for all options.
 
 ## Storage and persistence
 
@@ -340,14 +340,16 @@ Defaults are in `src/main/resources/application.properties`:
 | `server.address` | `0.0.0.0` | Bind address (all interfaces) |
 | `server.port` | `8080` | HTTP port |
 | `spring.mvc.async.request-timeout` | `-1` | No timeout for streamed responses |
-| `spring.datasource.url` | `jdbc:sqlite:./data/app.db` | SQLite database |
+| `spring.datasource.url` | `jdbc:sqlite:./data/app.db?journal_mode=WAL&busy_timeout=10000` | SQLite database (WAL + busy timeout avoids lock errors during uploads) |
 | `storage.root` | `./data/files` | Stored file bytes |
 | `storage.sweep.grace-seconds` | `1800` | Orphan/temp-file grace period |
 | `storage.sweep.interval-seconds` | `1800` | Orphan/temp sweep interval |
 | `server-id-path` | `./data/server-id` | Persistent server identity |
 | `address.refresh-millis` | `30000` | LAN re-detection interval |
-| `spring.servlet.multipart.max-file-size` | `2GB` | Per-file limit |
-| `spring.servlet.multipart.max-request-size` | `10GB` | Total request limit |
+| `spring.servlet.multipart.max-file-size` | `10GB` | Per-file limit |
+| `spring.servlet.multipart.max-request-size` | `20GB` | Total request limit |
+| `server.tomcat.max-part-count` | `10000` | Maximum multipart parts (files) per request |
+| `server.tomcat.max-part-header-size` | `16KB` | Maximum size of a multipart part header (long relative paths) |
 | `spring.servlet.multipart.file-size-threshold` | `0` | Write uploads straight to disk |
 | `spring.servlet.multipart.location` | `/var/tmp/selfdrop-uploads` | Multipart temp directory |
 | `worker.url` | empty (`WORKER_URL`) | Rendezvous Worker endpoint; empty disables publishing |
@@ -449,6 +451,7 @@ The same controls are available from a shell:
 The launcher also:
 
 - shows a starting page until `/ping` responds, then loads the normal UI;
+- provides a native multi-folder picker for the web UI's **Folder** button (WebKitGTK has no directory selection in its HTML file input), recursively uploading all files and stripping directory prefixes from stored item names;
 - writes server output to `data/desktop.log`;
 - runs from the repository root, so it keeps using the existing database and stored files;
 - keeps multipart upload scratch files in `data/tmp`, on the same filesystem as `data/files`.

@@ -5,6 +5,7 @@ import com.projects.selfdrop.dtos.responses.*;
 import com.projects.selfdrop.exceptions.FileNotFoundInDbException;
 import com.projects.selfdrop.interfaces.IFileService;
 import com.projects.selfdrop.interfaces.IFileStorage;
+import com.projects.selfdrop.utils.FileNames;
 import com.projects.selfdrop.utils.IdGenerator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -66,7 +67,7 @@ class UploadController {
                 }
 
                 CreateFileRequest createRequest = new UploadFileRequest(
-                        file.getOriginalFilename(),
+                        FileNames.baseName(file.getOriginalFilename()),
                         file.getContentType(),
                         file.getSize())
                         .toCreateFileRequest(id, chatId);
